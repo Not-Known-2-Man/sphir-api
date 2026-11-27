@@ -107,8 +107,8 @@ cannot be deleted or renamed: `DELETE` and a `PUT` that changes its name answer 
 ### Businesses (Cards)
 ```
 GET    /api/v1/users/get_businesses?page=1&per_page=50
-POST   /api/v1/businesses       Body: { title, description, website, email, tags, folder_id, og_image, price, site, published, is_private }
-PUT    /api/v1/businesses/:id   Body: { title?, description?, website?, tags?, folder_id?, og_image?, price?, site?, published?, is_private? }
+POST   /api/v1/businesses       Body: { title, description, website, email, tags, folder_id, og_image, price, site, published, is_private, content_kind }
+PUT    /api/v1/businesses/:id   Body: { title?, description?, website?, tags?, folder_id?, og_image?, price?, site?, published?, is_private?, content_kind? }
 DELETE /api/v1/businesses/:id
 ```
 
@@ -125,10 +125,19 @@ see a card only when it is unlocked and in at least one of the owner's `public` 
 (`connections` grants nothing until followers exist).
 
 `GET`/`POST /api/v1/preview` return `already_on_sphir`: `null`, or `{ count, title, description,
-type, image, price }` taken from the caller's own card or a card visible to others. When every
+type, image, price, content_kind }` taken from the caller's own card or a card visible to others. When every
 saved copy is hidden from the caller it is `{ count }` alone (how many people saved the link) and
 the preview is filled from the page and the AI as for a new link. If the page cannot be fetched,
 `GET` still answers 200 with empty fields and that `{ count }` (a link nobody saved gives 422).
+
+### Content kind
+
+`content_kind` is a second label beside the card type: one of `book`, `podcast`, `academic_paper`,
+`article`, `video`, `course`, `tool`, `news`, `recipe`, `event`, `place`, `other`, or `null`
+(not set). On `POST` and `PUT` any other value is rejected with 400 `{ "error": "Invalid content_kind" }`
+and nothing is stored; on `PUT`, an absent field keeps the stored value and `null` clears it. The
+AI suggests it: `GET`/`POST /api/v1/preview` and `POST /api/v1/ai/card-from-text` return
+`content_kind` (`null` when the AI gives none or a value outside the list).
 
 ### AI card fill and language
 

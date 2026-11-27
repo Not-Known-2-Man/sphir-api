@@ -449,12 +449,18 @@ app.get('/api/v1/users/get_businesses', authenticate, async (req, res, next) => 
   } catch (err) { next(err); }
 });
 
+// Content kind S3: a key from the S2 list, null to clear, or omitted.
+function contentKindAllowed(kind) {
+  return kind === undefined || kind === null || aiCard.CONTENT_KINDS.includes(kind);
+}
+
 // POST /api/v1/businesses
 app.post('/api/v1/businesses', authenticate, requireUser, async (req, res, next) => {
   try {
     const { title, description = '', website = '', email = '',
-            tags = [], folder_id = null, og_image, price, site, published, is_private } = req.body;
+            tags = [], folder_id = null, og_image, price, site, published, is_private, content_kind } = req.body;
     if (!title) return res.status(422).json({ error: 'title is required' });
+    if (!contentKindAllowed(content_kind)) return res.status(400).json({ error: 'Invalid content_kind' });
     if (!(await folderAllowed(folder_id, req.user.id))) {
       return res.status(422).json({ error: 'Folder not found' });
     }
@@ -467,10 +473,10 @@ app.post('/api/v1/businesses', authenticate, requireUser, async (req, res, next)
     }
 
     const { rows: [row] } = await query(
-      `INSERT INTO businesses (user_id, folder_id, title, description, website, email, tags, og_image, price, link_key, site, published, is_private)
-       VALUES (?, COALESCE(?::int, (SELECT id FROM folders WHERE user_id = ? AND is_default)), ?,?,?,?,?,?,?,?,?,?,?) RETURNING *`,
+      `INSERT INTO businesses (user_id, folder_id, title, description, website, email, tags, og_image, price, link_key, site, published, is_private, content_kind)
+       VALUES (?, COALESCE(?::int, (SELECT id FROM folders WHERE user_id = ? AND is_default)), ?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *`,
       // A new card is private unless the client explicitly sends false (card privacy S1).
-      [req.user.id, folder_id || null, req.user.id, shorten(title, MAX_TITLE), description, website, email, tagsJson, ogImageUrl, sanitizePrice(price), linkKey(website), sanitizeSite(site), sanitizePublished(published), is_private !== false]
+      [req.user.id, folder_id || null, req.user.id, shorten(title, MAX_TITLE), description, website, email, tagsJson, ogImageUrl, sanitizePrice(price), linkKey(website), sanitizeSite(site), sanitizePublished(published), is_private !== false, content_kind ?? null]
     );
     res.status(201).json(formatBusiness(row));
   } catch (err) { next(err); }
@@ -480,7 +486,8 @@ app.post('/api/v1/businesses', authenticate, requireUser, async (req, res, next)
 app.put('/api/v1/businesses/:id', authenticate, requireUser, async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { title, description, website, email, tags, folder_id, og_image, price, site, published, is_private } = req.body;
+    const { title, description, website, email, tags, folder_id, og_image, price, site, published, is_private, content_kind } = req.body;
+    if (!contentKindAllowed(content_kind)) return res.status(400).json({ error: 'Invalid content_kind' });
     if (!(await folderAllowed(folder_id, req.user.id))) {
       return res.status(422).json({ error: 'Folder not found' });
     }
@@ -515,10 +522,12 @@ app.put('/api/v1/businesses/:id', authenticate, requireUser, async (req, res, ne
          link_key    = COALESCE(?, link_key),
          site        = COALESCE(?, site),
          published   = COALESCE(?, published),
-         is_private  = COALESCE(?, is_private)
+         is_private  = COALESCE(?, is_private),
+         -- Omitted keeps the kind; null clears it.
+         content_kind = CASE WHEN ?::boolean THEN ?::text ELSE content_kind END
        WHERE id = ? AND user_id = ?`,
       // Only a boolean changes the lock; anything else keeps it.
-      [typeof title === 'string' ? shorten(title, MAX_TITLE) : title, description, website, email, tagsJson, folder_id || null, ogImage, priceVal, linkKeyVal, siteVal, publishedVal, typeof is_private === 'boolean' ? is_private : null, id, req.user.id]
+      [typeof title === 'string' ? shorten(title, MAX_TITLE) : title, description, website, email, tagsJson, folder_id || null, ogImage, priceVal, linkKeyVal, siteVal, publishedVal, typeof is_private === 'boolean' ? is_private : null, content_kind !== undefined, content_kind ?? null, id, req.user.id]
     );
     const card = await loadBusiness(id, req.user.id);
     if (!card) return res.status(404).json({ error: 'Business not found' });
@@ -672,7 +681,7 @@ async function lookupSavedLink(url, viewerId) {
     const count = rows[0]?.count || 0;
     if (count > 0) {
       const { rows: [recent] } = await query(
-        `SELECT b.title, b.description, b.tags, b.og_image, b.price
+        `SELECT b.title, b.description, b.tags, b.og_image, b.price, b.content_kind
          FROM businesses b
          WHERE b.link_key = ? AND (b.user_id = ? OR ${VISIBLE_TO_OTHERS})
          ORDER BY (b.user_id = ?) DESC, b.created_at DESC, b.id DESC
@@ -689,6 +698,7 @@ async function lookupSavedLink(url, viewerId) {
         type: typeTag ? typeTag.slice(1) : '',
         image: recent.og_image && recent.og_image.includes('/api/v1/images/') ? '' : recent.og_image,
         price: recent.price,
+        content_kind: recent.content_kind,
       };
     }
     return null;
@@ -736,6 +746,7 @@ async function finishPreview(req, url, meta, html = '', precomputedAlreadyOnSphi
       price: alreadyOnSphir.price,
       type: alreadyOnSphir.type || meta.type,
       image: alreadyOnSphir.image || meta.image,
+      content_kind: alreadyOnSphir.content_kind ?? null,
       already_on_sphir: alreadyOnSphir,
       ai: false,
       suggested_collection_id: null,
@@ -768,6 +779,7 @@ async function finishPreview(req, url, meta, html = '', precomputedAlreadyOnSphi
         if (aiResult.price) updatedMeta.price = aiResult.price;
         return {
           ...updatedMeta,
+          content_kind: aiResult.content_kind ?? null,
           already_on_sphir: alreadyOnSphir || null,
           ai: true,
           suggested_collection_id: aiResult.collection_id ?? null,
@@ -780,6 +792,7 @@ async function finishPreview(req, url, meta, html = '', precomputedAlreadyOnSphi
 
   return {
     ...meta,
+    content_kind: null,
     already_on_sphir: alreadyOnSphir || null,
     ai: false,
     suggested_collection_id: null,
@@ -877,6 +890,7 @@ app.get('/api/v1/preview', authenticate, requireUser, async (req, res) => {
         price: alreadyOnSphir.price,
         site: '',
         published: '',
+        content_kind: alreadyOnSphir.content_kind ?? null,
         already_on_sphir: alreadyOnSphir,
         ai: false,
         suggested_collection_id: null,
@@ -887,7 +901,7 @@ app.get('/api/v1/preview', authenticate, requireUser, async (req, res) => {
     if (alreadyOnSphir?.count > 0) {
       return res.json({
         url: req.query.url, title: '', description: '', image: '', type: 'link', tags: [],
-        price: '', site: '', published: '',
+        price: '', site: '', published: '', content_kind: null,
         already_on_sphir: { count: alreadyOnSphir.count },
         ai: false,
         suggested_collection_id: null,
@@ -921,6 +935,7 @@ const AI_FALLBACK_CARD = {
   description: '',
   price: '',
   type: null,
+  content_kind: null,
   suggested_collection_id: null,
 };
 
@@ -954,6 +969,7 @@ app.post('/api/v1/ai/card-from-text', authenticate, requireUser, async (req, res
         description: aiResult.description ?? '',
         price: aiResult.price ?? '',
         type: aiResult.type ?? null,
+        content_kind: aiResult.content_kind ?? null,
         suggested_collection_id: aiResult.collection_id ?? null,
       });
     }
@@ -1109,6 +1125,8 @@ async function migrate() {
     await client.query("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS published TEXT NOT NULL DEFAULT ''");
     // Card privacy: every card, existing ones included, starts locked.
     await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT true');
+    // Content kind: optional second label; existing cards have none.
+    await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS content_kind TEXT');
     await client.query("CREATE INDEX IF NOT EXISTS businesses_link_key_idx ON businesses (link_key)");
     // Extra collections of a card; the primary one stays in businesses.folder_id.
     await client.query(`CREATE TABLE IF NOT EXISTS business_folders (

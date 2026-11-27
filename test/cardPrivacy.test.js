@@ -158,6 +158,7 @@ test('card privacy', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, async (t)
     assert.equal(res.body.price, '$5');
     assert.deepEqual(res.body.already_on_sphir, {
       count: 1, title: c.title, description: 'Owner notes', type: 'book', image: 'https://example.com/i.jpg', price: '$5',
+      content_kind: null,
     });
   });
 

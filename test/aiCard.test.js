@@ -71,6 +71,7 @@ test('aiCard unit tests', async (t) => {
       description: 'Short AI description.',
       price: '$49.99',
       type: 'product',
+      content_kind: null,
       collection_id: 10,
     });
   });
