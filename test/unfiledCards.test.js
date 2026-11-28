@@ -102,7 +102,7 @@ test('unfiled cards default collection and card reuse', { skip: !baseTestDb && '
     assert.equal(get.image, 'https://example.com/stored.jpg');
     assert.equal(get.already_on_sphir.description, 'Stored description');
     assert.equal(get.already_on_sphir.type, 'product');
-    assert.deepEqual(Object.keys(get.already_on_sphir).sort(), ['count', 'description', 'image', 'price', 'title', 'type']);
+    assert.deepEqual(Object.keys(get.already_on_sphir).sort(), ['content_kind', 'count', 'description', 'image', 'price', 'title', 'type']);
     assert.equal(get.ai, false);
 
     const post = (await call(caller, 'POST', '/preview', {

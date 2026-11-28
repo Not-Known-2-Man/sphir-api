@@ -14,6 +14,7 @@ const AI_FALSE_BODY = {
   description: '',
   price: '',
   type: null,
+  content_kind: null,
   suggested_collection_id: null,
 };
 
@@ -171,6 +172,7 @@ test('POST /api/v1/ai/card-from-text', { skip: !baseTestDb && 'SPHIR_TEST_DB not
       description: 'Wireless noise-canceling headphones from screenshot.',
       price: '$349.99',
       type: 'product',
+      content_kind: null,
       suggested_collection_id: folder.id,
     });
 
@@ -215,6 +217,7 @@ test('POST /api/v1/ai/card-from-text', { skip: !baseTestDb && 'SPHIR_TEST_DB not
       description: 'Quick dinner.',
       price: '',
       type: 'recipe',
+      content_kind: null,
       suggested_collection_id: null,
     });
   });

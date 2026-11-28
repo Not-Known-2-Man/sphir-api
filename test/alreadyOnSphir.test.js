@@ -146,7 +146,7 @@ test('already on Sphir saved-link lookup', { skip: !baseTestDb && 'SPHIR_TEST_DB
     assert.equal(body.already_on_sphir.first_name, undefined);
     assert.equal(body.already_on_sphir.last_name, undefined);
     assert.equal(body.already_on_sphir.id, undefined);
-    assert.deepEqual(Object.keys(body.already_on_sphir).sort(), ['count', 'description', 'image', 'price', 'title', 'type']);
+    assert.deepEqual(Object.keys(body.already_on_sphir).sort(), ['content_kind', 'count', 'description', 'image', 'price', 'title', 'type']);
   });
 
   // (c) the caller's own save is counted
