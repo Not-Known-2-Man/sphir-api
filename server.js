@@ -13,6 +13,7 @@ const cors    = require('cors');
 const { Pool } = require('pg');
 const bcrypt  = require('bcryptjs');
 const { v4: uuidv4 } = require('uuid');
+const crypto  = require('crypto');
 const dns     = require('dns');
 const http    = require('http');
 const https   = require('https');
@@ -48,7 +49,8 @@ app.use((req, res, next) => {
 });
 
 app.use((req, res, next) => {
-  console.log(`[REQ] ${req.method} ${req.url}`);
+  // Public share tokens are the only key to a shared page, so they stay out of the logs.
+  console.log(`[REQ] ${req.method} ${req.url.replace(/^\/api\/v1\/public\/[^/?]*/, '/api/v1/public/:token')}`);
   next();
 });
 
@@ -708,6 +710,144 @@ async function lookupSavedLink(url, viewerId) {
   }
 }
 
+// ── Public share link (odd/tasks/public-share-link.md) ────────────────────────
+
+const SHARE_TOKEN = /^[A-Za-z0-9_-]{22}$/;
+const newShareToken = () => crypto.randomBytes(16).toString('base64url');
+
+// S4: "Saul D." from the owner's names; never any other account data.
+function sharedBy(first, last) {
+  const name = (first || '').trim();
+  if (!name) return null;
+  const initial = (last || '').trim().charAt(0).toUpperCase();
+  return initial ? `${name} ${initial}.` : name;
+}
+
+// S5: the only card fields a public page receives.
+function publicCard(row) {
+  const tags = parseTags(row.tags).filter(t => typeof t === 'string');
+  const typeTag = tags.find(t => t.length > 1 && t.startsWith('_'));
+  return {
+    title: row.title,
+    description: row.description,
+    type: typeTag ? typeTag.slice(1) : '',
+    content_kind: row.content_kind,
+    url: row.website,
+    image: row.og_image,
+    price: row.price,
+    site: row.site,
+    published: row.published,
+    tags: tags.filter(t => !t.startsWith('_')),
+  };
+}
+
+const PUBLIC_CARD_COLUMNS = 'b.title, b.description, b.tags, b.content_kind, b.website, b.og_image, b.price, b.site, b.published';
+
+// What the owner's share dialog needs: is the item visible to others now, and for a card that
+// no public collection holds, the primary collection that make_public would open (S3).
+async function shareState(db, kind, id, userId) {
+  if (kind === 'collection') {
+    const { rows: [f] } = await db.query(
+      'SELECT share_token, privacy FROM folders WHERE id = $1 AND user_id = $2', [id, userId]);
+    return f && { token: f.share_token, visible: f.privacy === 'public', collection: null };
+  }
+  const { rows: [b] } = await db.query(
+    `SELECT b.share_token, ${VISIBLE_TO_OTHERS} AS visible,
+            EXISTS (SELECT 1 FROM folders f WHERE f.user_id = b.user_id AND f.privacy = 'public'
+                    AND (f.id = b.folder_id OR f.id IN (SELECT bf.folder_id FROM business_folders bf WHERE bf.business_id = b.id))) AS in_public,
+            p.id AS primary_id, p.name AS primary_name
+     FROM businesses b LEFT JOIN folders p ON p.id = b.folder_id
+     WHERE b.id = $1 AND b.user_id = $2`, [id, userId]);
+  if (!b) return null;
+  const collection = !b.in_public && b.primary_id ? { id: b.primary_id, name: b.primary_name } : null;
+  return { token: b.share_token, visible: b.visible, collection };
+}
+
+// POST /api/v1/share { kind: 'card'|'collection', id, make_public? }
+// Owner only. Returns the item's stable token (created on first share) and whether it is visible.
+// make_public: true opens a collection, or unlocks a card and opens its primary collection when
+// none of its collections is public (S3).
+app.post('/api/v1/share', authenticate, requireUser, async (req, res, next) => {
+  const { kind, id, make_public } = req.body || {};
+  if (kind !== 'card' && kind !== 'collection') {
+    return res.status(422).json({ error: 'kind must be card or collection' });
+  }
+  if (!isValidId(id)) return res.status(404).json({ error: 'Not found' });
+  const table = kind === 'card' ? 'businesses' : 'folders';
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const { rows: [owned] } = await client.query(
+      `SELECT id FROM ${table} WHERE id = $1 AND user_id = $2 FOR UPDATE`, [id, req.user.id]);
+    if (!owned) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Not found' });
+    }
+    if (make_public === true) {
+      if (kind === 'collection') {
+        await client.query("UPDATE folders SET privacy = 'public' WHERE id = $1 AND user_id = $2", [id, req.user.id]);
+      } else {
+        const before = await shareState(client, kind, id, req.user.id);
+        await client.query('UPDATE businesses SET is_private = false WHERE id = $1 AND user_id = $2', [id, req.user.id]);
+        if (before.collection) {
+          await client.query("UPDATE folders SET privacy = 'public' WHERE id = $1 AND user_id = $2",
+            [before.collection.id, req.user.id]);
+        }
+      }
+    }
+    await client.query(
+      `UPDATE ${table} SET share_token = COALESCE(share_token, $1) WHERE id = $2 AND user_id = $3`,
+      [newShareToken(), id, req.user.id]);
+    const state = await shareState(client, kind, id, req.user.id);
+    await client.query('COMMIT');
+    res.json(state);
+  } catch (err) {
+    await client?.query('ROLLBACK').catch(() => {});
+    next(err);
+  } finally {
+    client?.release();
+  }
+});
+
+// GET /api/v1/public/:token — no login. A visible card or a public collection with its unlocked
+// cards, whitelisted (S5). Unknown, malformed and private tokens get the same 404 (S2).
+app.get('/api/v1/public/:token', async (req, res, next) => {
+  const notFound = () => res.status(404).json({ error: 'Not found' });
+  const { token } = req.params;
+  if (!SHARE_TOKEN.test(token)) return notFound();
+  try {
+    const { rows: [card] } = await query(
+      `SELECT ${PUBLIC_CARD_COLUMNS}, u.first_name, u.last_name
+       FROM businesses b JOIN users u ON u.id = b.user_id
+       WHERE b.share_token = ? AND ${VISIBLE_TO_OTHERS}`, [token]);
+    if (card) {
+      return res.json({ kind: 'card', card: publicCard(card), shared_by: sharedBy(card.first_name, card.last_name) });
+    }
+    const { rows: [folder] } = await query(
+      `SELECT f.id, f.name, f.description, u.first_name, u.last_name
+       FROM folders f JOIN users u ON u.id = f.user_id
+       WHERE f.share_token = ? AND f.privacy = 'public'`, [token]);
+    if (!folder) return notFound();
+    const { rows: cards } = await query(
+      `SELECT ${PUBLIC_CARD_COLUMNS}
+       FROM businesses b
+       WHERE NOT b.is_private AND b.user_id = (SELECT user_id FROM folders WHERE id = ?)
+         AND (b.folder_id = ? OR b.id IN (SELECT bf.business_id FROM business_folders bf WHERE bf.folder_id = ?))
+       ORDER BY b.created_at DESC, b.id DESC`, [folder.id, folder.id, folder.id]);
+    res.json({
+      kind: 'collection',
+      collection: {
+        name: folder.name,
+        description: folder.description,
+        card_count: cards.length,
+        cards: cards.map(publicCard),
+      },
+      shared_by: sharedBy(folder.first_name, folder.last_name),
+    });
+  } catch (err) { next(err); }
+});
+
 // AI calls per user per UTC day (S11). In memory: Render runs one instance, and a restart
 // only resets the count, so it caps cost without a table.
 const DEFAULT_AI_DAILY_LIMIT = 50;
@@ -1127,6 +1267,9 @@ async function migrate() {
     await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT true');
     // Content kind: optional second label; existing cards have none.
     await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS content_kind TEXT');
+    // Public share link: random token per shared card or collection, created on first share.
+    await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS share_token TEXT UNIQUE');
+    await client.query('ALTER TABLE folders ADD COLUMN IF NOT EXISTS share_token TEXT UNIQUE');
     await client.query("CREATE INDEX IF NOT EXISTS businesses_link_key_idx ON businesses (link_key)");
     // Extra collections of a card; the primary one stays in businesses.folder_id.
     await client.query(`CREATE TABLE IF NOT EXISTS business_folders (

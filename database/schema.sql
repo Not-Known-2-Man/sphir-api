@@ -54,6 +54,9 @@ ALTER TABLE businesses ADD COLUMN IF NOT EXISTS published TEXT NOT NULL DEFAULT 
 -- Every card, existing ones included, starts locked.
 ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE businesses ADD COLUMN IF NOT EXISTS content_kind TEXT;
+-- Public share link: random token per shared card or collection, created on first share.
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS share_token TEXT UNIQUE;
+ALTER TABLE folders ADD COLUMN IF NOT EXISTS share_token TEXT UNIQUE;
 CREATE INDEX IF NOT EXISTS businesses_link_key_idx ON businesses (link_key);
 
 -- Extra collections of a card; the primary one stays in businesses.folder_id.
