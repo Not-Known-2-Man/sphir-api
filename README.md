@@ -130,6 +130,23 @@ saved copy is hidden from the caller it is `{ count }` alone (how many people sa
 the preview is filled from the page and the AI as for a new link. If the page cannot be fetched,
 `GET` still answers 200 with empty fields and that `{ count }` (a link nobody saved gives 422).
 
+### Public share link
+
+`POST /api/v1/share` `{ kind: "card" | "collection", id, make_public? }` (owner only) returns
+`{ token, visible, collection }`. The token is random, created on the first share and reused after;
+the web link is `/s/<token>`. `visible` says whether others can see the item now. For a card that no
+public collection holds, `collection` is `{ id, name }` of its primary collection, else `null`.
+`make_public: true` sets a collection's privacy to `public`, or unlocks a card and makes that primary
+collection public. Another user's item, a bad id or a guest change nothing (404, 404, 403); any other
+`kind` gives 422.
+
+`GET /api/v1/public/:token` needs no login. It answers `{ kind: "card", card, shared_by }` for a card
+visible to others, or `{ kind: "collection", collection: { name, description, card_count, cards },
+shared_by }` for a `public` collection, listing only its unlocked cards. A card carries only `title`,
+`description`, `type`, `content_kind`, `url`, `image`, `price`, `site`, `published` and `tags`.
+`shared_by` is the owner's first name and last initial ("Saul D."), or `null`. Unknown, malformed
+and private tokens all get 404 `{ "error": "Not found" }`. Tokens are masked in the request log.
+
 ### Content kind
 
 `content_kind` is a second label beside the card type: one of `book`, `podcast`, `academic_paper`,
