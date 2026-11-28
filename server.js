@@ -50,7 +50,7 @@ app.use((req, res, next) => {
 
 app.use((req, res, next) => {
   // Public share tokens are the only key to a shared page, so they stay out of the logs.
-  console.log(`[REQ] ${req.method} ${req.url.replace(/^\/api\/v1\/public\/[^/?]*/, '/api/v1/public/:token')}`);
+  console.log(`[REQ] ${req.method} ${req.url.replace(/(\/public\/+)[^/?]*/i, '$1:token')}`);
   next();
 });
 
@@ -719,7 +719,7 @@ const newShareToken = () => crypto.randomBytes(16).toString('base64url');
 function sharedBy(first, last) {
   const name = (first || '').trim();
   if (!name) return null;
-  const initial = (last || '').trim().charAt(0).toUpperCase();
+  const [initial = ''] = [...(last || '').trim().toUpperCase()];
   return initial ? `${name} ${initial}.` : name;
 }
 
@@ -756,7 +756,7 @@ async function shareState(db, kind, id, userId) {
             EXISTS (SELECT 1 FROM folders f WHERE f.user_id = b.user_id AND f.privacy = 'public'
                     AND (f.id = b.folder_id OR f.id IN (SELECT bf.folder_id FROM business_folders bf WHERE bf.business_id = b.id))) AS in_public,
             p.id AS primary_id, p.name AS primary_name
-     FROM businesses b LEFT JOIN folders p ON p.id = b.folder_id
+     FROM businesses b LEFT JOIN folders p ON p.id = b.folder_id AND p.user_id = b.user_id
      WHERE b.id = $1 AND b.user_id = $2`, [id, userId]);
   if (!b) return null;
   const collection = !b.in_public && b.primary_id ? { id: b.primary_id, name: b.primary_name } : null;
@@ -772,7 +772,7 @@ app.post('/api/v1/share', authenticate, requireUser, async (req, res, next) => {
   if (kind !== 'card' && kind !== 'collection') {
     return res.status(422).json({ error: 'kind must be card or collection' });
   }
-  if (!isValidId(id)) return res.status(404).json({ error: 'Not found' });
+  if (!['number', 'string'].includes(typeof id) || !isValidId(id)) return res.status(404).json({ error: 'Not found' });
   const table = kind === 'card' ? 'businesses' : 'folders';
   let client;
   try {

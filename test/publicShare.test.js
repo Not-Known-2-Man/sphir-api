@@ -225,6 +225,59 @@ test('public share link', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, asyn
     assert.deepEqual(await publicGet(folderToken), { status: 404, body: NOT_FOUND });
   });
 
+  await t.test('S2, S5: cross-user business_folders rows never expose a card', async () => {
+    const aPriv = await folder('private');
+    const bPub = await folder('public', viewer);
+    const c = await card({ folder_id: aPriv.id, is_private: false });
+    await pool.query('INSERT INTO business_folders (business_id, folder_id, position) VALUES ($1,$2,0)', [c.id, bPub.id]);
+    const tok = (await share(owner, { kind: 'card', id: c.id })).body;
+    assert.equal(tok.visible, false);
+    assert.deepEqual(await publicGet(tok.token), { status: 404, body: NOT_FOUND });
+    const bt = (await share(viewer, { kind: 'collection', id: bPub.id })).body.token;
+    assert.equal((await publicGet(bt)).body.collection.card_count, 0);
+    const aPub = await folder('public');
+    const bc = await card({ is_private: false }, viewer);
+    await pool.query('INSERT INTO business_folders (business_id, folder_id, position) VALUES ($1,$2,0)', [bc.id, aPub.id]);
+    const at = (await share(owner, { kind: 'collection', id: aPub.id })).body.token;
+    assert.equal((await publicGet(at)).body.collection.card_count, 0);
+  });
+
+  await t.test('S1: concurrent first shares converge on one token', async () => {
+    const c = await card({ folder_id: (await folder('private')).id });
+    const rs = await Promise.all(Array.from({ length: 10 }, () => share(owner, { kind: 'card', id: c.id })));
+    assert.equal(new Set(rs.map(r => r.body.token)).size, 1);
+  });
+
+  await t.test('S1, S3: make_public that is not boolean true changes nothing; an array id is 404', async () => {
+    const f = await folder('private');
+    const c = await card({ folder_id: f.id });
+    const r = await share(owner, { kind: 'card', id: c.id, make_public: 'true' });
+    assert.equal(r.body.visible, false);
+    assert.deepEqual(await cardRow(c.id), { is_private: true, share_token: r.body.token });
+    assert.equal((await folderRow(f.id)).privacy, 'private');
+    assert.deepEqual(await share(owner, { kind: 'card', id: [c.id], make_public: true }), { status: 404, body: NOT_FOUND });
+    assert.equal((await cardRow(c.id)).is_private, true);
+  });
+
+  await t.test('S4: the last initial of a name starting with an emoji stays whole', async () => {
+    const eve = await signUp('eve@example.com', 'Eve', '\u{1F600}Smith');
+    const c = await card({ folder_id: (await folder('public', eve)).id, is_private: false }, eve);
+    const { body: { token } } = await share(eve, { kind: 'card', id: c.id });
+    assert.equal((await publicGet(token)).body.shared_by, 'Eve \u{1F600}.');
+  });
+
+  await t.test('S1: share tokens never reach the request log, whatever the path case', async (st) => {
+    const lines = [];
+    st.mock.method(console, 'log', (...args) => { lines.push(args.join(' ')); });
+    const secret = 'Zz9_secretTokenValue-1';
+    await fetch(`${base.replace('/api/v1', '')}/API/V1/PUBLIC/${secret}`);
+    await publicGet(secret);
+    await fetch(`${base}/public/${secret}?a=1`);
+    st.mock.restoreAll();
+    assert.ok(lines.some(l => l.includes('/public/:token') || l.includes('/PUBLIC/:token')));
+    assert.ok(!lines.some(l => l.includes(secret)), lines.join('\n'));
+  });
+
   await t.test('S1: the migration adds empty share_token columns to existing rows', async () => {
     await pool.query('ALTER TABLE businesses DROP COLUMN share_token');
     await pool.query('ALTER TABLE folders DROP COLUMN share_token');
