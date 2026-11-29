@@ -772,6 +772,9 @@ app.post('/api/v1/share', authenticate, requireUser, async (req, res, next) => {
   if (kind !== 'card' && kind !== 'collection') {
     return res.status(422).json({ error: 'kind must be card or collection' });
   }
+  if (make_public !== undefined && make_public !== true) {
+    return res.status(422).json({ error: 'make_public must be true' });
+  }
   if (!['number', 'string'].includes(typeof id) || !isValidId(id)) return res.status(404).json({ error: 'Not found' });
   const table = kind === 'card' ? 'businesses' : 'folders';
   let client;

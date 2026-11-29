@@ -138,7 +138,7 @@ the web link is `/s/<token>`. `visible` says whether others can see the item now
 public collection holds, `collection` is `{ id, name }` of its primary collection, else `null`.
 `make_public: true` sets a collection's privacy to `public`, or unlocks a card and makes that primary
 collection public. Another user's item, a bad id or a guest change nothing (404, 404, 403); any other
-`kind` gives 422.
+`kind` or a `make_public` other than `true` gives 422.
 
 `GET /api/v1/public/:token` needs no login. It answers `{ kind: "card", card, shared_by }` for a card
 visible to others, or `{ kind: "collection", collection: { name, description, card_count, cards },
