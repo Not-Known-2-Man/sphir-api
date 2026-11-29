@@ -62,7 +62,7 @@ let baseURL = URL(string: "http://localhost:3000")!
 POST /api/v1/auth/sign_in
 Body: { "email": "...", "password": "..." }
 
-Response: { "token": "...", "uid": "...", "client": "...", "first_name": "...", "last_name": "..." }
+Response: { "token": "...", "uid": "...", "client": "...", "first_name": "...", "last_name": "...", "username": "..." | null }
 ```
 
 ### Sign up
@@ -70,7 +70,7 @@ Response: { "token": "...", "uid": "...", "client": "...", "first_name": "...", 
 POST /api/v1/auth
 Body: { "email": "...", "password": "...", "password_confirmation": "...", "account_type": "personal", "domain": "sphir.io" }
 
-Response: { "token": "...", "uid": "...", "client": "...", "first_name": "...", "last_name": "..." }
+Response: { "token": "...", "uid": "...", "client": "...", "first_name": "...", "last_name": "...", "username": null }
 ```
 
 ### Guest mode (no account)
@@ -167,6 +167,25 @@ DELETE /api/v1/related    Body: { card_id, target_kind, target_id }
 - `DELETE /api/v1/related` returns `204`. Deleting `B–A` removes an `A–B` card↔card link.
 - Bad `kind`/`target_kind` or self-links return `422`. Missing, malformed, array, or another user's
   items return `404 { "error": "Not found" }`. Deleting a card or collection deletes its links.
+
+### Usernames and followers
+```
+PUT    /api/v1/users/me/username               Body: { username } -> { username }
+GET    /api/v1/users/search?q=                 -> [{ username, display_name }] (max 20)
+POST   /api/v1/follows                         Body: { username } -> { username, display_name, status, created_at }
+DELETE /api/v1/follows/:username               -> 204 (cancel pending or unfollow)
+GET    /api/v1/follows/requests                -> [{ username, display_name, created_at }]
+POST   /api/v1/follows/requests/:username/approve -> { username, display_name, status, created_at }
+POST   /api/v1/follows/requests/:username/reject  -> 204
+GET    /api/v1/followers                       -> [{ username, display_name }]
+GET    /api/v1/following                       -> [{ username, display_name, status }]
+DELETE /api/v1/followers/:username             -> 204
+```
+
+Usernames are 3–30 characters of `a-z`, `0-9`, `_`, `.` (leading `@` stripped on input), stored lowercase
+and unique case-insensitively (`409` on conflict, `422` on invalid format, `403` for guests). Following is
+one-way and starts as `pending` until approved or rejected. Deleting an account deletes follows and
+requests in both directions.
 
 ### Content kind
 
