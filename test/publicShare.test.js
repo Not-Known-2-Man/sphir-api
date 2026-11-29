@@ -248,15 +248,21 @@ test('public share link', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, asyn
     assert.equal(new Set(rs.map(r => r.body.token)).size, 1);
   });
 
-  await t.test('S1, S3: make_public that is not boolean true changes nothing; an array id is 404', async () => {
+  await t.test('S1, S3: make_public that is not boolean true is 422 and changes nothing; an array id is 404', async () => {
     const f = await folder('private');
     const c = await card({ folder_id: f.id });
-    const r = await share(owner, { kind: 'card', id: c.id, make_public: 'true' });
-    assert.equal(r.body.visible, false);
-    assert.deepEqual(await cardRow(c.id), { is_private: true, share_token: r.body.token });
-    assert.equal((await folderRow(f.id)).privacy, 'private');
+    for (const bad of ['true', false, 1, null]) {
+      const r = await share(owner, { kind: 'card', id: c.id, make_public: bad });
+      assert.deepEqual(r, { status: 422, body: { error: 'make_public must be true' } });
+      assert.deepEqual(await cardRow(c.id), { is_private: true, share_token: null });
+      assert.deepEqual(await folderRow(f.id), { privacy: 'private', share_token: null });
+    }
     assert.deepEqual(await share(owner, { kind: 'card', id: [c.id], make_public: true }), { status: 404, body: NOT_FOUND });
     assert.equal((await cardRow(c.id)).is_private, true);
+    const ok = await share(owner, { kind: 'card', id: c.id });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.visible, false);
+    assert.match(ok.body.token, /^[A-Za-z0-9_-]{22}$/);
   });
 
   await t.test('S4: the last initial of a name starting with an emoji stays whole', async () => {
