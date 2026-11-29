@@ -75,3 +75,16 @@ CREATE TABLE IF NOT EXISTS images (
   data       BYTEA NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Related links between cards and collections (S3, S4, S6).
+CREATE TABLE IF NOT EXISTS related_links (
+  id          SERIAL      PRIMARY KEY,
+  user_id     INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  card_id     INT         NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  target_kind TEXT        NOT NULL CHECK (target_kind IN ('card', 'collection')),
+  target_id   INT         NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (card_id, target_kind, target_id)
+);
+CREATE INDEX IF NOT EXISTS related_links_target_idx ON related_links (target_kind, target_id);
+CREATE INDEX IF NOT EXISTS related_links_user_idx ON related_links (user_id);

@@ -419,6 +419,7 @@ app.delete('/api/v1/folders/:id', authenticate, requireUser, async (req, res, ne
        WHERE folder_id = $1 AND user_id = $2`,
       [id, req.user.id]
     );
+    await client.query("DELETE FROM related_links WHERE target_kind = 'collection' AND target_id = $1 AND user_id = $2", [id, req.user.id]);
     await client.query('DELETE FROM folders WHERE id = $1 AND user_id = $2', [id, req.user.id]);
     await client.query('COMMIT');
     res.json({ success: true });
@@ -595,20 +596,36 @@ app.put('/api/v1/businesses/:id/folders', authenticate, requireUser, async (req,
 
 // DELETE /api/v1/businesses/:id
 app.delete('/api/v1/businesses/:id', authenticate, requireUser, async (req, res, next) => {
+  let client;
   try {
     const { id } = req.params;
-    const result = await query(
-      'DELETE FROM businesses WHERE id = ? AND user_id = ? RETURNING og_image',
+    client = await pool.connect();
+    await client.query('BEGIN');
+    await client.query(
+      "DELETE FROM related_links WHERE user_id = $1 AND (card_id = $2 OR (target_kind = 'card' AND target_id = $2))",
+      [req.user.id, id]
+    );
+    const result = await client.query(
+      'DELETE FROM businesses WHERE id = $1 AND user_id = $2 RETURNING og_image',
       [id, req.user.id]
     );
-    if (!result.rowCount) return res.status(404).json({ error: 'Business not found' });
+    if (!result.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Business not found' });
+    }
+    await client.query('COMMIT');
     try {
       await deleteImageIfOrphan(result.rows[0].og_image, req.user.id);
     } catch (cleanupErr) {
       console.warn(`[images] orphan cleanup failed: ${cleanupErr?.message || cleanupErr}`);
     }
     res.json({ success: true });
-  } catch (err) { next(err); }
+  } catch (err) {
+    await client?.query('ROLLBACK').catch(() => {});
+    next(err);
+  } finally {
+    client?.release();
+  }
 });
 
 // ── URL Preview ───────────────────────────────────────────────────────────────
@@ -845,6 +862,138 @@ app.get('/api/v1/public/:token', async (req, res, next) => {
       },
       shared_by: sharedBy(folder.first_name, folder.last_name),
     });
+  } catch (err) { next(err); }
+});
+
+// ── Related cards & collections (S3, S4, S6) ──────────────────────────────────
+
+function cardTypeFromTags(tags) {
+  const typeTag = parseTags(tags).find(t => typeof t === 'string' && t.length > 1 && t.startsWith('_'));
+  return typeTag ? typeTag.slice(1) : null;
+}
+
+function isScalarValidId(value) {
+  return ['number', 'string'].includes(typeof value) && isValidId(value);
+}
+
+async function ownsItem(db, kind, id, userId) {
+  const table = kind === 'card' ? 'businesses' : 'folders';
+  const { rows } = await db.query(`SELECT id FROM ${table} WHERE id = $1 AND user_id = $2`, [id, userId]);
+  return rows.length > 0;
+}
+
+// Card<->card links are bidirectional and stored once with the smaller id first.
+function canonicalRelatedPair(cardId, targetKind, targetId) {
+  if (targetKind === 'card' && cardId > targetId) return [targetId, cardId];
+  return [cardId, targetId];
+}
+
+async function validateRelatedMutation(db, body, userId) {
+  const { card_id, target_kind, target_id } = body || {};
+  if (target_kind !== 'card' && target_kind !== 'collection') {
+    return { status: 422, body: { error: 'target_kind must be card or collection' } };
+  }
+  if (!isScalarValidId(card_id) || !isScalarValidId(target_id)) {
+    return { status: 404, body: { error: 'Not found' } };
+  }
+  const cardId = Number(card_id);
+  const targetId = Number(target_id);
+  if (target_kind === 'card' && cardId === targetId) {
+    return { status: 422, body: { error: 'A card cannot be linked to itself' } };
+  }
+  if (!(await ownsItem(db, 'card', cardId, userId)) || !(await ownsItem(db, target_kind, targetId, userId))) {
+    return { status: 404, body: { error: 'Not found' } };
+  }
+  const [storedCardId, storedTargetId] = canonicalRelatedPair(cardId, target_kind, targetId);
+  return { cardId, targetKind: target_kind, targetId, storedCardId, storedTargetId };
+}
+
+// GET /api/v1/related?kind=card|collection&id=<id>
+app.get('/api/v1/related', authenticate, requireUser, async (req, res, next) => {
+  const { kind, id } = req.query;
+  if (kind !== 'card' && kind !== 'collection') {
+    return res.status(422).json({ error: 'kind must be card or collection' });
+  }
+  if (!isScalarValidId(id)) {
+    return res.status(404).json({ error: 'Not found' });
+  }
+  const itemId = Number(id);
+  try {
+    if (!(await ownsItem(pool, kind, itemId, req.user.id))) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+    const { rows } = kind === 'card'
+      ? await pool.query(
+          `SELECT 'card' AS kind, b.id, b.title, b.og_image, b.tags, rl.created_at
+             FROM related_links rl
+             JOIN businesses b ON b.id = CASE WHEN rl.card_id = $1 THEN rl.target_id ELSE rl.card_id END
+            WHERE rl.user_id = $2 AND rl.target_kind = 'card'
+              AND (rl.card_id = $1 OR rl.target_id = $1) AND b.user_id = $2
+           UNION ALL
+           SELECT 'collection' AS kind, f.id, f.name AS title, NULL AS og_image, '[]'::jsonb AS tags, rl.created_at
+             FROM related_links rl
+             JOIN folders f ON f.id = rl.target_id
+            WHERE rl.user_id = $2 AND rl.card_id = $1 AND rl.target_kind = 'collection' AND f.user_id = $2
+           ORDER BY created_at DESC, kind, id`,
+          [itemId, req.user.id]
+        )
+      : await pool.query(
+          `SELECT 'card' AS kind, b.id, b.title, b.og_image, b.tags, rl.created_at
+             FROM related_links rl
+             JOIN businesses b ON b.id = rl.card_id
+            WHERE rl.user_id = $2 AND rl.target_kind = 'collection' AND rl.target_id = $1 AND b.user_id = $2
+            ORDER BY rl.created_at DESC, b.id`,
+          [itemId, req.user.id]
+        );
+
+    res.json({
+      related: rows.map(row => ({
+        kind: row.kind,
+        id: row.id,
+        title: row.title,
+        image: row.kind === 'collection' ? null : (row.og_image || null),
+        card_type: row.kind === 'collection' ? null : cardTypeFromTags(row.tags),
+      })),
+    });
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/related { card_id, target_kind, target_id }
+app.post('/api/v1/related', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const check = await validateRelatedMutation(pool, req.body, req.user.id);
+    if (check.status) return res.status(check.status).json(check.body);
+
+    const { rows: [created] } = await pool.query(
+      `INSERT INTO related_links (user_id, card_id, target_kind, target_id)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (card_id, target_kind, target_id) DO NOTHING
+       RETURNING *`,
+      [req.user.id, check.storedCardId, check.targetKind, check.storedTargetId]
+    );
+    if (created) return res.status(201).json({ link: created });
+
+    const { rows: [existing] } = await pool.query(
+      `SELECT * FROM related_links
+        WHERE user_id = $1 AND card_id = $2 AND target_kind = $3 AND target_id = $4`,
+      [req.user.id, check.storedCardId, check.targetKind, check.storedTargetId]
+    );
+    res.status(200).json({ link: existing });
+  } catch (err) { next(err); }
+});
+
+// DELETE /api/v1/related { card_id, target_kind, target_id }
+app.delete('/api/v1/related', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const check = await validateRelatedMutation(pool, req.body, req.user.id);
+    if (check.status) return res.status(check.status).json(check.body);
+
+    await pool.query(
+      `DELETE FROM related_links
+        WHERE user_id = $1 AND card_id = $2 AND target_kind = $3 AND target_id = $4`,
+      [req.user.id, check.storedCardId, check.targetKind, check.storedTargetId]
+    );
+    res.status(204).end();
   } catch (err) { next(err); }
 });
 
@@ -1286,6 +1435,18 @@ async function migrate() {
       data       BYTEA NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )`);
+    // Related links between cards and collections (S3, S4, S6).
+    await client.query(`CREATE TABLE IF NOT EXISTS related_links (
+      id          SERIAL      PRIMARY KEY,
+      user_id     INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      card_id     INT         NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      target_kind TEXT        NOT NULL CHECK (target_kind IN ('card', 'collection')),
+      target_id   INT         NOT NULL,
+      created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (card_id, target_kind, target_id)
+    )`);
+    await client.query('CREATE INDEX IF NOT EXISTS related_links_target_idx ON related_links (target_kind, target_id)');
+    await client.query('CREATE INDEX IF NOT EXISTS related_links_user_idx ON related_links (user_id)');
     // Default "Unfiled Cards" collection (demo-feedback-1125 S3, S4). Nothing is deleted: it only
     // flags or creates one folder per user and re-points cards that have no primary collection.
     await client.query("ALTER TABLE folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT false");
