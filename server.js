@@ -910,10 +910,10 @@ async function validateRelatedMutation(db, body, userId, { lock = false } = {}) 
   if (target_kind === 'card' && cardId === targetId) {
     return { status: 422, body: { error: 'A card cannot be linked to itself' } };
   }
-  if (!(await ownsItem(db, 'card', cardId, userId, lock)) || !(await ownsItem(db, target_kind, targetId, userId, lock))) {
+  const [storedCardId, storedTargetId] = canonicalRelatedPair(cardId, target_kind, targetId);
+  if (!(await ownsItem(db, 'card', storedCardId, userId, lock)) || !(await ownsItem(db, target_kind, storedTargetId, userId, lock))) {
     return { status: 404, body: { error: 'Not found' } };
   }
-  const [storedCardId, storedTargetId] = canonicalRelatedPair(cardId, target_kind, targetId);
   return { cardId, targetKind: target_kind, targetId, storedCardId, storedTargetId };
 }
 
@@ -973,6 +973,14 @@ app.post('/api/v1/related', authenticate, requireUser, async (req, res, next) =>
   try {
     client = await pool.connect();
     await client.query('BEGIN');
+    const { rows: userRows } = await client.query(
+      'SELECT id FROM users WHERE id = $1 FOR KEY SHARE',
+      [req.user.id]
+    );
+    if (userRows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Not found' });
+    }
     const check = await validateRelatedMutation(client, req.body, req.user.id, { lock: true });
     if (check.status) {
       await client.query('ROLLBACK');

@@ -386,4 +386,45 @@ test('related links between cards and collections', { skip: !baseTestDb && 'SPHI
       assert.equal(rows[0].count, 0);
     }
   });
+
+  await t.test('POST racing account delete never 500s nor orphans', async () => {
+    for (let round = 0; round < 5; round++) {
+      const tempUser = await signUp(`race-delete-account-${round}@example.com`);
+      const c1 = await createCard({ title: `Race Account Card A ${round}` }, tempUser);
+      const c2 = await createCard({ title: `Race Account Card B ${round}` }, tempUser);
+      const userId = c1.user_id;
+      assert.ok(Number.isInteger(userId));
+
+      const postPromises = Array.from({ length: 10 }, (_, idx) =>
+        addRelated(
+          tempUser,
+          idx % 2 === 0
+            ? { card_id: c1.id, target_kind: 'card', target_id: c2.id }
+            : { card_id: c2.id, target_kind: 'card', target_id: c1.id }
+        )
+      );
+      const delPromise = api('DELETE', '/auth', tempUser, { password: 'Password123!' });
+      const results = await Promise.all([...postPromises, delPromise]);
+      const postResults = results.slice(0, -1);
+      const delResult = results[results.length - 1];
+
+      assert.equal(delResult.status, 200);
+      for (const res of postResults) {
+        assert.notEqual(res.status, 500);
+        assert.ok([200, 201, 401, 404].includes(res.status), `unexpected POST status ${res.status}`);
+      }
+
+      const { rows: cardLinkRows } = await pool.query(
+        "SELECT COUNT(*)::int AS count FROM related_links WHERE card_id = ANY($1) OR (target_kind = 'card' AND target_id = ANY($1))",
+        [[c1.id, c2.id]]
+      );
+      assert.equal(cardLinkRows[0].count, 0);
+
+      const { rows: userLinkRows } = await pool.query(
+        'SELECT COUNT(*)::int AS count FROM related_links WHERE user_id = $1',
+        [userId]
+      );
+      assert.equal(userLinkRows[0].count, 0);
+    }
+  });
 });
