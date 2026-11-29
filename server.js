@@ -1322,9 +1322,23 @@ async function resolveViewerAccess(db, viewerId, targetUserId) {
   return { followStatus, allowedPrivacies };
 }
 
+// Non-negative integer query param; `fallback` when absent, null when invalid.
+function parsePageParam(value, fallback) {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'string' || !/^\d{1,9}$/.test(value)) return null;
+  return Number(value);
+}
+
 // GET /api/v1/users/:username/profile
 app.get('/api/v1/users/:username/profile', authenticate, requireUser, async (req, res, next) => {
   try {
+    const limit = parsePageParam(req.query.limit, 50);
+    if (limit === null || limit < 1 || limit > 100) {
+      return res.status(422).json({ error: 'limit must be an integer between 1 and 100' });
+    }
+    const offset = parsePageParam(req.query.offset, 0);
+    if (offset === null) return res.status(422).json({ error: 'offset must be a non-negative integer' });
+
     const target = await findUserByUsername(pool, req.params.username);
     if (!target) return res.status(404).json({ error: 'Not found' });
 
@@ -1351,9 +1365,12 @@ app.get('/api/v1/users/:username/profile', authenticate, requireUser, async (req
        FROM folders f
        WHERE f.user_id = $1
          AND f.privacy = ANY($2::text[])
-       ORDER BY f.created_at ASC, f.id ASC`,
-      [target.id, allowedPrivacies]
+       ORDER BY f.created_at ASC, f.id ASC
+       LIMIT $3 OFFSET $4`,
+      [target.id, allowedPrivacies, limit + 1, offset]
     );
+    const hasMore = collections.length > limit;
+    if (hasMore) collections.pop();
 
     res.json({
       username: target.username,
@@ -1362,6 +1379,7 @@ app.get('/api/v1/users/:username/profile', authenticate, requireUser, async (req
       followers_count: counts.followers_count,
       following_count: counts.following_count,
       collections,
+      next_offset: hasMore ? offset + limit : null,
     });
   } catch (err) { next(err); }
 });
