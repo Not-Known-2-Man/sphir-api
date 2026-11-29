@@ -237,6 +237,7 @@ app.post('/api/v1/auth/sign_in', async (req, res, next) => {
       client:     clientToUse,
       first_name: user.first_name,
       last_name:  user.last_name,
+      username:   user.username || null,
     });
   } catch (err) { next(err); }
 });
@@ -280,6 +281,7 @@ async function handleSignUp(req, res, next) {
       client,
       first_name: first_name || '',
       last_name:  last_name  || '',
+      username:   null,
     });
   } catch (err) { next(err); }
 }
@@ -1032,6 +1034,376 @@ app.delete('/api/v1/related', authenticate, requireUser, async (req, res, next) 
   } catch (err) { next(err); }
 });
 
+// ── Users & Follows (Followers P6a T1) ────────────────────────────────────────
+
+const USERNAME_RE = /^[a-z0-9_.]{3,30}$/;
+
+function normalizeUsername(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = (raw.startsWith('@') ? raw.slice(1) : raw).toLowerCase();
+  return USERNAME_RE.test(cleaned) ? cleaned : null;
+}
+
+function displayName(first, last) {
+  return [first, last].map(s => (s || '').trim()).filter(Boolean).join(' ');
+}
+
+async function findUserByUsername(db, rawUsername) {
+  const username = normalizeUsername(rawUsername);
+  if (!username) return null;
+  const { rows: [user] } = await db.query(
+    'SELECT id, username, first_name, last_name FROM users WHERE lower(username) = $1 AND is_guest = false',
+    [username]
+  );
+  return user || null;
+}
+
+// PUT /api/v1/users/me/username { username }
+app.put('/api/v1/users/me/username', authenticate, requireUser, async (req, res, next) => {
+  const username = normalizeUsername(req.body?.username);
+  if (!username) {
+    return res.status(422).json({ error: 'Username must be 3-30 characters using a-z, 0-9, _ or .' });
+  }
+  try {
+    const { rows: [updated] } = await query(
+      'UPDATE users SET username = ? WHERE id = ? RETURNING username',
+      [username, req.user.id]
+    );
+    if (!updated) return res.status(401).json({ error: 'Invalid or expired token' });
+    res.json({ username: updated.username });
+  } catch (err) {
+    if (err?.code === '23505') {
+      return res.status(409).json({ error: 'Username is already taken' });
+    }
+    next(err);
+  }
+});
+
+// GET /api/v1/users/me — the caller's own username and display name
+app.get('/api/v1/users/me', authenticate, requireUser, (req, res) => {
+  res.json({
+    username: req.user.username || null,
+    display_name: displayName(req.user.first_name, req.user.last_name),
+  });
+});
+
+// GET /api/v1/users/search?q=
+app.get('/api/v1/users/search', authenticate, async (req, res, next) => {
+  try {
+    if (req.user.is_guest) return res.json([]);
+    const raw = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const prefix = (raw.startsWith('@') ? raw.slice(1) : raw).toLowerCase();
+    if (!prefix || !/^[a-z0-9_.]+$/.test(prefix)) return res.json([]);
+
+    const escaped = prefix.replace(/[\\%_]/g, '\\$&');
+    const { rows } = await query(
+      `SELECT username, first_name, last_name
+       FROM users
+       WHERE username IS NOT NULL
+         AND is_guest = false
+         AND id <> ?
+         AND lower(username) LIKE ? ESCAPE '\\'
+       ORDER BY username ASC
+       LIMIT 20`,
+      [req.user.id, `${escaped}%`]
+    );
+    res.json(rows.map(u => ({
+      username: u.username,
+      display_name: displayName(u.first_name, u.last_name),
+    })));
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/follows { username }
+app.post('/api/v1/follows', authenticate, requireUser, async (req, res, next) => {
+  const rawUsername = req.body?.username;
+  if (typeof rawUsername !== 'string' || !rawUsername.trim()) {
+    return res.status(422).json({ error: 'username is required' });
+  }
+  let client;
+  try {
+    const target = await findUserByUsername(pool, rawUsername);
+    if (!target) return res.status(404).json({ error: 'User not found' });
+    if (target.id === req.user.id) {
+      return res.status(422).json({ error: 'You cannot follow yourself' });
+    }
+
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const pairIds = [req.user.id, target.id].sort((a, b) => a - b);
+    const { rows: lockedUsers } = await client.query(
+      'SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR KEY SHARE',
+      [pairIds]
+    );
+    if (lockedUsers.length < 2) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const { rows: [created] } = await client.query(
+      `INSERT INTO follows (follower_id, followed_id, status)
+       VALUES ($1, $2, 'pending')
+       ON CONFLICT (follower_id, followed_id) DO NOTHING
+       RETURNING status, created_at`,
+      [req.user.id, target.id]
+    );
+    let row = created;
+    const statusCode = created ? 201 : 200;
+    if (!row) {
+      ({ rows: [row] } = await client.query(
+        'SELECT status, created_at FROM follows WHERE follower_id = $1 AND followed_id = $2',
+        [req.user.id, target.id]
+      ));
+    }
+    if (!row) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'User not found' });
+    }
+    await client.query('COMMIT');
+    res.status(statusCode).json({
+      username: target.username,
+      display_name: displayName(target.first_name, target.last_name),
+      status: row.status,
+      created_at: row.created_at,
+    });
+  } catch (err) {
+    await client?.query('ROLLBACK').catch(() => {});
+    next(err);
+  } finally {
+    client?.release();
+  }
+});
+
+// DELETE /api/v1/follows/:username — cancel pending request or unfollow
+app.delete('/api/v1/follows/:username', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const target = await findUserByUsername(pool, req.params.username);
+    if (!target) return res.status(404).json({ error: 'Follow not found' });
+    const { rowCount } = await query(
+      'DELETE FROM follows WHERE follower_id = ? AND followed_id = ?',
+      [req.user.id, target.id]
+    );
+    if (rowCount === 0) return res.status(404).json({ error: 'Follow not found' });
+    res.status(204).end();
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/follows/requests — incoming pending follow requests
+app.get('/api/v1/follows/requests', authenticate, async (req, res, next) => {
+  try {
+    if (req.user.is_guest) return res.json([]);
+    const { rows } = await query(
+      `SELECT u.username, u.first_name, u.last_name, f.created_at
+       FROM follows f
+       JOIN users u ON u.id = f.follower_id
+       WHERE f.followed_id = ?
+         AND f.status = 'pending'
+         AND u.username IS NOT NULL
+         AND u.is_guest = false
+       ORDER BY f.created_at DESC, u.username ASC`,
+      [req.user.id]
+    );
+    res.json(rows.map(r => ({
+      username: r.username,
+      display_name: displayName(r.first_name, r.last_name),
+      created_at: r.created_at,
+    })));
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/follows/requests/:username/approve
+app.post('/api/v1/follows/requests/:username/approve', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const requester = await findUserByUsername(pool, req.params.username);
+    if (!requester) return res.status(404).json({ error: 'Follow request not found' });
+    const { rows: [updated] } = await query(
+      `UPDATE follows
+       SET status = 'approved'
+       WHERE follower_id = ? AND followed_id = ? AND status = 'pending'
+       RETURNING status, created_at`,
+      [requester.id, req.user.id]
+    );
+    if (!updated) return res.status(404).json({ error: 'Follow request not found' });
+    res.json({
+      username: requester.username,
+      display_name: displayName(requester.first_name, requester.last_name),
+      status: updated.status,
+      created_at: updated.created_at,
+    });
+  } catch (err) { next(err); }
+});
+
+// POST /api/v1/follows/requests/:username/reject
+app.post('/api/v1/follows/requests/:username/reject', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const requester = await findUserByUsername(pool, req.params.username);
+    if (!requester) return res.status(404).json({ error: 'Follow request not found' });
+    const { rowCount } = await query(
+      `DELETE FROM follows
+       WHERE follower_id = ? AND followed_id = ? AND status = 'pending'`,
+      [requester.id, req.user.id]
+    );
+    if (rowCount === 0) return res.status(404).json({ error: 'Follow request not found' });
+    res.status(204).end();
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/followers — approved followers of current user
+app.get('/api/v1/followers', authenticate, async (req, res, next) => {
+  try {
+    if (req.user.is_guest) return res.json([]);
+    const { rows } = await query(
+      `SELECT u.username, u.first_name, u.last_name
+       FROM follows f
+       JOIN users u ON u.id = f.follower_id
+       WHERE f.followed_id = ?
+         AND f.status = 'approved'
+         AND u.username IS NOT NULL
+         AND u.is_guest = false
+       ORDER BY f.created_at DESC, u.username ASC`,
+      [req.user.id]
+    );
+    res.json(rows.map(r => ({
+      username: r.username,
+      display_name: displayName(r.first_name, r.last_name),
+    })));
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/following — users current user follows (approved and pending)
+app.get('/api/v1/following', authenticate, async (req, res, next) => {
+  try {
+    if (req.user.is_guest) return res.json([]);
+    const { rows } = await query(
+      `SELECT u.username, u.first_name, u.last_name, f.status
+       FROM follows f
+       JOIN users u ON u.id = f.followed_id
+       WHERE f.follower_id = ?
+         AND u.username IS NOT NULL
+         AND u.is_guest = false
+       ORDER BY f.created_at DESC, u.username ASC`,
+      [req.user.id]
+    );
+    res.json(rows.map(r => ({
+      username: r.username,
+      display_name: displayName(r.first_name, r.last_name),
+      status: r.status,
+    })));
+  } catch (err) { next(err); }
+});
+
+// DELETE /api/v1/followers/:username — remove an approved follower
+app.delete('/api/v1/followers/:username', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const follower = await findUserByUsername(pool, req.params.username);
+    if (!follower) return res.status(404).json({ error: 'Follower not found' });
+    const { rowCount } = await query(
+      `DELETE FROM follows
+       WHERE follower_id = ? AND followed_id = ? AND status = 'approved'`,
+      [follower.id, req.user.id]
+    );
+    if (rowCount === 0) return res.status(404).json({ error: 'Follower not found' });
+    res.status(204).end();
+  } catch (err) { next(err); }
+});
+
+// ── Follower visibility (Followers P6a T2, S5) ────────────────────────────────
+
+async function resolveViewerAccess(db, viewerId, targetUserId) {
+  if (viewerId === targetUserId) {
+    return { followStatus: 'self', allowedPrivacies: ['public', 'connections'] };
+  }
+  const { rows: [follow] } = await db.query(
+    'SELECT status FROM follows WHERE follower_id = $1 AND followed_id = $2',
+    [viewerId, targetUserId]
+  );
+  const followStatus = follow?.status || 'none';
+  const allowedPrivacies = followStatus === 'approved' ? ['public', 'connections'] : ['public'];
+  return { followStatus, allowedPrivacies };
+}
+
+// GET /api/v1/users/:username/profile
+app.get('/api/v1/users/:username/profile', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const target = await findUserByUsername(pool, req.params.username);
+    if (!target) return res.status(404).json({ error: 'Not found' });
+
+    const { followStatus, allowedPrivacies } = await resolveViewerAccess(pool, req.user.id, target.id);
+
+    const { rows: [counts] } = await pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM follows f JOIN users u ON u.id = f.follower_id
+          WHERE f.followed_id = $1 AND f.status = 'approved' AND u.is_guest = false) AS followers_count,
+         (SELECT COUNT(*)::int FROM follows f JOIN users u ON u.id = f.followed_id
+          WHERE f.follower_id = $1 AND f.status = 'approved' AND u.is_guest = false) AS following_count`,
+      [target.id]
+    );
+
+    const { rows: collections } = await pool.query(
+      `SELECT f.id, f.name, f.privacy,
+              (SELECT COUNT(*)::int
+               FROM businesses b
+               WHERE NOT b.is_private
+                 AND b.user_id = f.user_id
+                 AND (b.folder_id = f.id
+                      OR b.id IN (SELECT bf.business_id FROM business_folders bf WHERE bf.folder_id = f.id))
+              ) AS card_count
+       FROM folders f
+       WHERE f.user_id = $1
+         AND f.privacy = ANY($2::text[])
+       ORDER BY f.created_at ASC, f.id ASC`,
+      [target.id, allowedPrivacies]
+    );
+
+    res.json({
+      username: target.username,
+      display_name: displayName(target.first_name, target.last_name),
+      follow_status: followStatus,
+      followers_count: counts.followers_count,
+      following_count: counts.following_count,
+      collections,
+    });
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/users/:username/collections/:id
+app.get('/api/v1/users/:username/collections/:id', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const target = await findUserByUsername(pool, req.params.username);
+    if (!target) return res.status(404).json({ error: 'Not found' });
+
+    const { allowedPrivacies } = await resolveViewerAccess(pool, req.user.id, target.id);
+
+    const { rows: [folder] } = await pool.query(
+      `SELECT id, name, privacy
+       FROM folders
+       WHERE id = $1 AND user_id = $2 AND privacy = ANY($3::text[])`,
+      [req.params.id, target.id, allowedPrivacies]
+    );
+    if (!folder) return res.status(404).json({ error: 'Not found' });
+
+    const { rows: cards } = await pool.query(
+      `SELECT ${PUBLIC_CARD_COLUMNS}
+       FROM businesses b
+       WHERE NOT b.is_private
+         AND b.user_id = $1
+         AND (b.folder_id = $2
+              OR b.id IN (SELECT bf.business_id FROM business_folders bf WHERE bf.folder_id = $2))
+       ORDER BY b.created_at DESC, b.id DESC`,
+      [target.id, folder.id]
+    );
+
+    res.json({
+      collection: {
+        id: folder.id,
+        name: folder.name,
+        privacy: folder.privacy,
+      },
+      cards: cards.map(publicCard),
+    });
+  } catch (err) { next(err); }
+});
+
 // AI calls per user per UTC day (S11). In memory: Render runs one instance, and a restart
 // only resets the count, so it caps cost without a table.
 const DEFAULT_AI_DAILY_LIMIT = 50;
@@ -1482,6 +1854,19 @@ async function migrate() {
     )`);
     await client.query('CREATE INDEX IF NOT EXISTS related_links_target_idx ON related_links (target_kind, target_id)');
     await client.query('CREATE INDEX IF NOT EXISTS related_links_user_idx ON related_links (user_id)');
+    // Usernames and follows (Followers P6a T1).
+    await client.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(30)');
+    await client.query('CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx ON users (lower(username)) WHERE username IS NOT NULL');
+    await client.query('CREATE INDEX IF NOT EXISTS users_username_pattern_idx ON users (lower(username) text_pattern_ops)');
+    await client.query(`CREATE TABLE IF NOT EXISTS follows (
+      follower_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      followed_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status      VARCHAR(20) NOT NULL CHECK (status IN ('pending', 'approved')),
+      created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (follower_id, followed_id),
+      CHECK (follower_id <> followed_id)
+    )`);
+    await client.query('CREATE INDEX IF NOT EXISTS follows_followed_status_idx ON follows (followed_id, status)');
     // Default "Unfiled Cards" collection (demo-feedback-1125 S3, S4). Nothing is deleted: it only
     // flags or creates one folder per user and re-points cards that have no primary collection.
     await client.query("ALTER TABLE folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT false");

@@ -11,8 +11,13 @@ CREATE TABLE IF NOT EXISTS users (
   uid           VARCHAR(255),
   client        VARCHAR(255),
   is_guest      BOOLEAN      NOT NULL DEFAULT false,
+  username      VARCHAR(30),
   created_at    TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(30);
+CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx ON users (lower(username)) WHERE username IS NOT NULL;
+CREATE INDEX IF NOT EXISTS users_username_pattern_idx ON users (lower(username) text_pattern_ops);
 
 CREATE TABLE IF NOT EXISTS folders (
   id          SERIAL       PRIMARY KEY,
@@ -88,3 +93,14 @@ CREATE TABLE IF NOT EXISTS related_links (
 );
 CREATE INDEX IF NOT EXISTS related_links_target_idx ON related_links (target_kind, target_id);
 CREATE INDEX IF NOT EXISTS related_links_user_idx ON related_links (user_id);
+
+-- Follows and pending follow requests (Followers P6a T1).
+CREATE TABLE IF NOT EXISTS follows (
+  follower_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  followed_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status      VARCHAR(20) NOT NULL CHECK (status IN ('pending', 'approved')),
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (follower_id, followed_id),
+  CHECK (follower_id <> followed_id)
+);
+CREATE INDEX IF NOT EXISTS follows_followed_status_idx ON follows (followed_id, status);
