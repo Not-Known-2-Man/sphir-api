@@ -222,4 +222,81 @@ test('related links between cards and collections', { skip: !baseTestDb && 'SPHI
     assert.equal(delC3.status, 200);
     assert.deepEqual((await getRelated(owner, 'card', c1.id)).body.related, []);
   });
+
+  await t.test('concurrent identical POSTs never return 500 and create a single row', async () => {
+    const a = await createCard({ title: 'Concurrent A' });
+    const b = await createCard({ title: 'Concurrent B' });
+
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        addRelated(owner, { card_id: a.id, target_kind: 'card', target_id: b.id })
+      )
+    );
+
+    const statuses = results.map((r) => r.status);
+    assert.equal(statuses.filter((s) => s === 201).length, 1);
+    assert.equal(statuses.filter((s) => s === 200).length, 9);
+
+    const { rows: countRows } = await pool.query(
+      "SELECT COUNT(*)::int AS count FROM related_links WHERE target_kind = 'card' AND ((card_id = $1 AND target_id = $2) OR (card_id = $2 AND target_id = $1))",
+      [a.id, b.id]
+    );
+    assert.equal(countRows[0].count, 1);
+  });
+
+  await t.test('foreign user DELETE gets 404 and leaves link intact', async () => {
+    const a = await createCard({ title: 'Mine A', og_image: 'https://example.com/mine-a.jpg', tags: ['_article'] });
+    const b = await createCard({ title: 'Mine B', og_image: 'https://example.com/mine-b.jpg', tags: ['_video'] });
+
+    const created = await addRelated(owner, { card_id: a.id, target_kind: 'card', target_id: b.id });
+    assert.equal(created.status, 201);
+
+    const foreignDel = await removeRelated(other, { card_id: a.id, target_kind: 'card', target_id: b.id });
+    assert.deepEqual(foreignDel, { status: 404, body: NOT_FOUND });
+
+    const listed = await getRelated(owner, 'card', a.id);
+    assert.equal(listed.status, 200);
+    assert.deepEqual(listed.body.related, [
+      { kind: 'card', id: b.id, title: 'Mine B', image: 'https://example.com/mine-b.jpg', card_type: 'video' },
+    ]);
+  });
+
+  await t.test('account deletion removes the user related_links', async () => {
+    const tempUser = await signUp('delete-account-links@example.com');
+    const c1 = await createCard({ title: 'Temp Card 1' }, tempUser);
+    const c2 = await createCard({ title: 'Temp Card 2' }, tempUser);
+    const col = await createFolder('Temp User Col', tempUser);
+
+    assert.equal((await addRelated(tempUser, { card_id: c1.id, target_kind: 'card', target_id: c2.id })).status, 201);
+    assert.equal((await addRelated(tempUser, { card_id: c1.id, target_kind: 'collection', target_id: col.id })).status, 201);
+
+    const delAccount = await api('DELETE', '/auth', tempUser, { password: 'Password123!' });
+    assert.equal(delAccount.status, 200);
+    assert.deepEqual(delAccount.body, { success: true });
+
+    const { rows: linkRows } = await pool.query(
+      "SELECT COUNT(*)::int AS count FROM related_links WHERE card_id = ANY($1) OR (target_kind = 'card' AND target_id = ANY($1))",
+      [[c1.id, c2.id]]
+    );
+    assert.equal(linkRows[0].count, 0);
+  });
+
+  await t.test('card delete failure path returns 404 and preserves links', async () => {
+    const a = await createCard({ title: 'Protected A', og_image: 'https://example.com/prot-a.jpg', tags: ['_book'] });
+    const b = await createCard({ title: 'Protected B', og_image: 'https://example.com/prot-b.jpg', tags: ['_article'] });
+
+    assert.equal((await addRelated(owner, { card_id: a.id, target_kind: 'card', target_id: b.id })).status, 201);
+
+    const missingDel = await api('DELETE', '/businesses/999999', owner);
+    assert.deepEqual(missingDel, { status: 404, body: { error: 'Business not found' } });
+
+    const foreignDel = await api('DELETE', `/businesses/${a.id}`, other);
+    assert.deepEqual(foreignDel, { status: 404, body: { error: 'Business not found' } });
+
+    const listed = await getRelated(owner, 'card', a.id);
+    assert.equal(listed.status, 200);
+    assert.deepEqual(listed.body.related, [
+      { kind: 'card', id: b.id, title: 'Protected B', image: 'https://example.com/prot-b.jpg', card_type: 'article' },
+    ]);
+  });
 });
