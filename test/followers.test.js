@@ -568,4 +568,44 @@ test('followers', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, async (t) =>
     );
     assert.equal(count, 0);
   });
+
+  await t.test('S1: concurrent claims of the same username give one 200 and the rest 409', async () => {
+    const users = await Promise.all(
+      Array.from({ length: 10 }, (_, i) => signUp(`race_name_${i}@example.test`))
+    );
+    const names = ['Race_Claim', 'race_claim', '@RACE_CLAIM'];
+    const results = await Promise.all(
+      users.map((h, i) => api('PUT', '/users/me/username', h, { username: names[i % names.length] }))
+    );
+    const statuses = results.map(r => r.status).sort();
+    assert.deepEqual(statuses, [200, ...Array(9).fill(409)]);
+    const { rows: [{ count }] } = await pool.query(
+      "SELECT COUNT(*)::int AS count FROM users WHERE lower(username) = 'race_claim'"
+    );
+    assert.equal(count, 1);
+  });
+
+  await t.test('S3: concurrent duplicate follow requests create one row and no error', async () => {
+    const alice = await createUserWithUsername('race_f_alice@example.test', 'race_f_alice');
+    await createUserWithUsername('race_f_bob@example.test', 'race_f_bob');
+    const results = await Promise.all(
+      Array.from({ length: 20 }, () => api('POST', '/follows', alice, { username: 'race_f_bob' }))
+    );
+    const statuses = results.map(r => r.status).sort();
+    assert.deepEqual(statuses, [...Array(19).fill(200), 201]);
+    for (const r of results) assert.equal(r.body.status, 'pending');
+    const following = (await api('GET', '/following', alice)).body;
+    assert.equal(following.length, 1);
+  });
+
+  await t.test('S2: search treats LIKE wildcards literally and ignores array queries', async () => {
+    const searcher = await createUserWithUsername('wild_searcher@example.test', 'wild_searcher');
+    await createUserWithUsername('wild_target@example.test', 'wild_target');
+    assert.deepEqual((await api('GET', '/users/search?q=wild%25', searcher)).body, []);
+    assert.deepEqual((await api('GET', '/users/search?q=w&q=x', searcher)).body, []);
+    assert.deepEqual(
+      (await api('GET', '/users/search?q=wild_t', searcher)).body,
+      [{ username: 'wild_target', display_name: 'Test User' }]
+    );
+  });
 });
