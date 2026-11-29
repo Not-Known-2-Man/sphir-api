@@ -299,4 +299,91 @@ test('related links between cards and collections', { skip: !baseTestDb && 'SPHI
       { kind: 'card', id: b.id, title: 'Protected B', image: 'https://example.com/prot-b.jpg', card_type: 'article' },
     ]);
   });
+
+  await t.test('concurrent POSTs against collection DELETE leave no orphan links', async () => {
+    const cards = await Promise.all(
+      Array.from({ length: 10 }, (_, idx) => createCard({ title: `Race Col Card ${idx}` }))
+    );
+
+    for (let round = 0; round < 5; round++) {
+      const col = await createFolder(`Race Col ${round}`);
+      const postPromises = cards.map((c) =>
+        addRelated(owner, { card_id: c.id, target_kind: 'collection', target_id: col.id })
+      );
+      const delPromise = api('DELETE', `/folders/${col.id}`, owner);
+      const results = await Promise.all([...postPromises, delPromise]);
+      const postResults = results.slice(0, -1);
+      const delResult = results[results.length - 1];
+
+      assert.equal(delResult.status, 200);
+      for (const res of postResults) {
+        assert.notEqual(res.status, 500);
+        assert.ok([200, 201, 404].includes(res.status), `unexpected POST status ${res.status}`);
+      }
+
+      const { rows } = await pool.query(
+        "SELECT COUNT(*)::int AS count FROM related_links WHERE target_kind = 'collection' AND target_id = $1",
+        [col.id]
+      );
+      assert.equal(rows[0].count, 0);
+    }
+  });
+
+  await t.test('concurrent POSTs against target card DELETE leave no orphan links', async () => {
+    const sources = await Promise.all(
+      Array.from({ length: 10 }, (_, idx) => createCard({ title: `Race Target Source ${idx}` }))
+    );
+
+    for (let round = 0; round < 5; round++) {
+      const target = await createCard({ title: `Race Target B ${round}` });
+      const postPromises = sources.map((a) =>
+        addRelated(owner, { card_id: a.id, target_kind: 'card', target_id: target.id })
+      );
+      const delPromise = api('DELETE', `/businesses/${target.id}`, owner);
+      const results = await Promise.all([...postPromises, delPromise]);
+      const postResults = results.slice(0, -1);
+      const delResult = results[results.length - 1];
+
+      assert.equal(delResult.status, 200);
+      for (const res of postResults) {
+        assert.notEqual(res.status, 500);
+        assert.ok([200, 201, 404].includes(res.status), `unexpected POST status ${res.status}`);
+      }
+
+      const { rows } = await pool.query(
+        "SELECT COUNT(*)::int AS count FROM related_links WHERE card_id = $1 OR (target_kind = 'card' AND target_id = $1)",
+        [target.id]
+      );
+      assert.equal(rows[0].count, 0);
+    }
+  });
+
+  await t.test('concurrent POSTs against source card DELETE never return 500', async () => {
+    const targets = await Promise.all(
+      Array.from({ length: 10 }, (_, idx) => createCard({ title: `Race Source Target ${idx}` }))
+    );
+
+    for (let round = 0; round < 5; round++) {
+      const source = await createCard({ title: `Race Source A ${round}` });
+      const postPromises = targets.map((b) =>
+        addRelated(owner, { card_id: source.id, target_kind: 'card', target_id: b.id })
+      );
+      const delPromise = api('DELETE', `/businesses/${source.id}`, owner);
+      const results = await Promise.all([...postPromises, delPromise]);
+      const postResults = results.slice(0, -1);
+      const delResult = results[results.length - 1];
+
+      assert.equal(delResult.status, 200);
+      for (const res of postResults) {
+        assert.notEqual(res.status, 500);
+        assert.ok([200, 201, 404].includes(res.status), `unexpected POST status ${res.status}`);
+      }
+
+      const { rows } = await pool.query(
+        "SELECT COUNT(*)::int AS count FROM related_links WHERE card_id = $1 OR (target_kind = 'card' AND target_id = $1)",
+        [source.id]
+      );
+      assert.equal(rows[0].count, 0);
+    }
+  });
 });

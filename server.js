@@ -601,6 +601,14 @@ app.delete('/api/v1/businesses/:id', authenticate, requireUser, async (req, res,
     const { id } = req.params;
     client = await pool.connect();
     await client.query('BEGIN');
+    const { rows: [business] } = await client.query(
+      'SELECT id FROM businesses WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [id, req.user.id]
+    );
+    if (!business) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Business not found' });
+    }
     await client.query(
       "DELETE FROM related_links WHERE user_id = $1 AND (card_id = $2 OR (target_kind = 'card' AND target_id = $2))",
       [req.user.id, id]
@@ -876,9 +884,10 @@ function isScalarValidId(value) {
   return ['number', 'string'].includes(typeof value) && isValidId(value);
 }
 
-async function ownsItem(db, kind, id, userId) {
+async function ownsItem(db, kind, id, userId, lock = false) {
   const table = kind === 'card' ? 'businesses' : 'folders';
-  const { rows } = await db.query(`SELECT id FROM ${table} WHERE id = $1 AND user_id = $2`, [id, userId]);
+  const suffix = lock ? ' FOR SHARE' : '';
+  const { rows } = await db.query(`SELECT id FROM ${table} WHERE id = $1 AND user_id = $2${suffix}`, [id, userId]);
   return rows.length > 0;
 }
 
@@ -888,7 +897,7 @@ function canonicalRelatedPair(cardId, targetKind, targetId) {
   return [cardId, targetId];
 }
 
-async function validateRelatedMutation(db, body, userId) {
+async function validateRelatedMutation(db, body, userId, { lock = false } = {}) {
   const { card_id, target_kind, target_id } = body || {};
   if (target_kind !== 'card' && target_kind !== 'collection') {
     return { status: 422, body: { error: 'target_kind must be card or collection' } };
@@ -901,7 +910,7 @@ async function validateRelatedMutation(db, body, userId) {
   if (target_kind === 'card' && cardId === targetId) {
     return { status: 422, body: { error: 'A card cannot be linked to itself' } };
   }
-  if (!(await ownsItem(db, 'card', cardId, userId)) || !(await ownsItem(db, target_kind, targetId, userId))) {
+  if (!(await ownsItem(db, 'card', cardId, userId, lock)) || !(await ownsItem(db, target_kind, targetId, userId, lock))) {
     return { status: 404, body: { error: 'Not found' } };
   }
   const [storedCardId, storedTargetId] = canonicalRelatedPair(cardId, target_kind, targetId);
@@ -960,26 +969,41 @@ app.get('/api/v1/related', authenticate, requireUser, async (req, res, next) => 
 
 // POST /api/v1/related { card_id, target_kind, target_id }
 app.post('/api/v1/related', authenticate, requireUser, async (req, res, next) => {
+  let client;
   try {
-    const check = await validateRelatedMutation(pool, req.body, req.user.id);
-    if (check.status) return res.status(check.status).json(check.body);
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const check = await validateRelatedMutation(client, req.body, req.user.id, { lock: true });
+    if (check.status) {
+      await client.query('ROLLBACK');
+      return res.status(check.status).json(check.body);
+    }
 
-    const { rows: [created] } = await pool.query(
+    const { rows: [created] } = await client.query(
       `INSERT INTO related_links (user_id, card_id, target_kind, target_id)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (card_id, target_kind, target_id) DO NOTHING
        RETURNING *`,
       [req.user.id, check.storedCardId, check.targetKind, check.storedTargetId]
     );
-    if (created) return res.status(201).json({ link: created });
+    if (created) {
+      await client.query('COMMIT');
+      return res.status(201).json({ link: created });
+    }
 
-    const { rows: [existing] } = await pool.query(
+    const { rows: [existing] } = await client.query(
       `SELECT * FROM related_links
         WHERE user_id = $1 AND card_id = $2 AND target_kind = $3 AND target_id = $4`,
       [req.user.id, check.storedCardId, check.targetKind, check.storedTargetId]
     );
+    await client.query('COMMIT');
     res.status(200).json({ link: existing });
-  } catch (err) { next(err); }
+  } catch (err) {
+    await client?.query('ROLLBACK').catch(() => {});
+    next(err);
+  } finally {
+    client?.release();
+  }
 });
 
 // DELETE /api/v1/related { card_id, target_kind, target_id }
