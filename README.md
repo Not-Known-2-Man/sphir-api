@@ -147,6 +147,27 @@ shared_by }` for a `public` collection, listing only its unlocked cards. A card 
 `shared_by` is the owner's first name and last initial ("Saul D."), or `null`. Unknown, malformed
 and private tokens all get 404 `{ "error": "Not found" }`. Tokens are masked in the request log.
 
+### Related cards and collections
+
+Owner-only endpoints (`Authorization: Bearer <token>`, guests get 403) for linking a card to
+another card or a collection owned by the same user:
+
+```
+GET    /api/v1/related?kind=card|collection&id=<id>
+POST   /api/v1/related    Body: { card_id, target_kind, target_id }
+DELETE /api/v1/related    Body: { card_id, target_kind, target_id }
+```
+
+- `GET /api/v1/related` returns `{ related: [ { kind: "card" | "collection", id, title, image, card_type } ] }`
+  (`title` is the card title or collection name; `image` and `card_type` are `null` for collections).
+  For a card, it lists every related card on either side of a card↔card link plus every linked collection;
+  for a collection, it lists every card linked to it.
+- `POST /api/v1/related` returns `201 { link }` on creation and `200 { link }` when the link already
+  exists (including the reversed pair for card↔card links, which are bidirectional and stored once).
+- `DELETE /api/v1/related` returns `204`. Deleting `B–A` removes an `A–B` card↔card link.
+- Bad `kind`/`target_kind` or self-links return `422`. Missing, malformed, array, or another user's
+  items return `404 { "error": "Not found" }`. Deleting a card or collection deletes its links.
+
 ### Content kind
 
 `content_kind` is a second label beside the card type: one of `book`, `podcast`, `academic_paper`,
