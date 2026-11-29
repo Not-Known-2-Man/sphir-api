@@ -1079,6 +1079,14 @@ app.put('/api/v1/users/me/username', authenticate, requireUser, async (req, res,
   }
 });
 
+// GET /api/v1/users/me — the caller's own username and display name
+app.get('/api/v1/users/me', authenticate, requireUser, (req, res) => {
+  res.json({
+    username: req.user.username || null,
+    display_name: displayName(req.user.first_name, req.user.last_name),
+  });
+});
+
 // GET /api/v1/users/search?q=
 app.get('/api/v1/users/search', authenticate, async (req, res, next) => {
   try {

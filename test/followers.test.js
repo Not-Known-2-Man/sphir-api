@@ -569,6 +569,19 @@ test('followers', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, async (t) =>
     assert.equal(count, 0);
   });
 
+  await t.test('S1: GET /users/me returns only the caller username and display name', async () => {
+    const headers = await signUp('me_alice@example.test', 'Me', 'Alice');
+    assert.deepEqual(await api('GET', '/users/me', headers), {
+      status: 200, body: { username: null, display_name: 'Me Alice' },
+    });
+    assert.equal((await api('PUT', '/users/me/username', headers, { username: '@Me_Alice' })).status, 200);
+    assert.deepEqual(await api('GET', '/users/me', headers), {
+      status: 200, body: { username: 'me_alice', display_name: 'Me Alice' },
+    });
+    assert.equal((await api('GET', '/users/me', await guestSignIn())).status, 403);
+    assert.equal((await api('GET', '/users/me', {})).status, 401);
+  });
+
   await t.test('S1: concurrent claims of the same username give one 200 and the rest 409', async () => {
     const users = await Promise.all(
       Array.from({ length: 10 }, (_, i) => signUp(`race_name_${i}@example.test`))

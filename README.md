@@ -170,6 +170,7 @@ DELETE /api/v1/related    Body: { card_id, target_kind, target_id }
 
 ### Usernames and followers
 ```
+GET    /api/v1/users/me                        -> { username, display_name } (caller only)
 PUT    /api/v1/users/me/username               Body: { username } -> { username }
 GET    /api/v1/users/search?q=                 -> [{ username, display_name }] (max 20)
 GET    /api/v1/users/:username/profile         -> { username, display_name, follow_status, followers_count, following_count, collections }
