@@ -1299,6 +1299,103 @@ app.delete('/api/v1/followers/:username', authenticate, requireUser, async (req,
   } catch (err) { next(err); }
 });
 
+// ── Follower visibility (Followers P6a T2, S5) ────────────────────────────────
+
+async function resolveViewerAccess(db, viewerId, targetUserId) {
+  if (viewerId === targetUserId) {
+    return { followStatus: 'self', allowedPrivacies: ['public', 'connections'] };
+  }
+  const { rows: [follow] } = await db.query(
+    'SELECT status FROM follows WHERE follower_id = $1 AND followed_id = $2',
+    [viewerId, targetUserId]
+  );
+  const followStatus = follow?.status || 'none';
+  const allowedPrivacies = followStatus === 'approved' ? ['public', 'connections'] : ['public'];
+  return { followStatus, allowedPrivacies };
+}
+
+// GET /api/v1/users/:username/profile
+app.get('/api/v1/users/:username/profile', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const target = await findUserByUsername(pool, req.params.username);
+    if (!target) return res.status(404).json({ error: 'Not found' });
+
+    const { followStatus, allowedPrivacies } = await resolveViewerAccess(pool, req.user.id, target.id);
+
+    const { rows: [counts] } = await pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM follows f JOIN users u ON u.id = f.follower_id
+          WHERE f.followed_id = $1 AND f.status = 'approved' AND u.is_guest = false) AS followers_count,
+         (SELECT COUNT(*)::int FROM follows f JOIN users u ON u.id = f.followed_id
+          WHERE f.follower_id = $1 AND f.status = 'approved' AND u.is_guest = false) AS following_count`,
+      [target.id]
+    );
+
+    const { rows: collections } = await pool.query(
+      `SELECT f.id, f.name, f.privacy,
+              (SELECT COUNT(*)::int
+               FROM businesses b
+               WHERE NOT b.is_private
+                 AND b.user_id = f.user_id
+                 AND (b.folder_id = f.id
+                      OR b.id IN (SELECT bf.business_id FROM business_folders bf WHERE bf.folder_id = f.id))
+              ) AS card_count
+       FROM folders f
+       WHERE f.user_id = $1
+         AND f.privacy = ANY($2::text[])
+       ORDER BY f.created_at ASC, f.id ASC`,
+      [target.id, allowedPrivacies]
+    );
+
+    res.json({
+      username: target.username,
+      display_name: displayName(target.first_name, target.last_name),
+      follow_status: followStatus,
+      followers_count: counts.followers_count,
+      following_count: counts.following_count,
+      collections,
+    });
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/users/:username/collections/:id
+app.get('/api/v1/users/:username/collections/:id', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const target = await findUserByUsername(pool, req.params.username);
+    if (!target) return res.status(404).json({ error: 'Not found' });
+
+    const { allowedPrivacies } = await resolveViewerAccess(pool, req.user.id, target.id);
+
+    const { rows: [folder] } = await pool.query(
+      `SELECT id, name, privacy
+       FROM folders
+       WHERE id = $1 AND user_id = $2 AND privacy = ANY($3::text[])`,
+      [req.params.id, target.id, allowedPrivacies]
+    );
+    if (!folder) return res.status(404).json({ error: 'Not found' });
+
+    const { rows: cards } = await pool.query(
+      `SELECT ${PUBLIC_CARD_COLUMNS}
+       FROM businesses b
+       WHERE NOT b.is_private
+         AND b.user_id = $1
+         AND (b.folder_id = $2
+              OR b.id IN (SELECT bf.business_id FROM business_folders bf WHERE bf.folder_id = $2))
+       ORDER BY b.created_at DESC, b.id DESC`,
+      [target.id, folder.id]
+    );
+
+    res.json({
+      collection: {
+        id: folder.id,
+        name: folder.name,
+        privacy: folder.privacy,
+      },
+      cards: cards.map(publicCard),
+    });
+  } catch (err) { next(err); }
+});
+
 // AI calls per user per UTC day (S11). In memory: Render runs one instance, and a restart
 // only resets the count, so it caps cost without a table.
 const DEFAULT_AI_DAILY_LIMIT = 50;
@@ -1752,6 +1849,7 @@ async function migrate() {
     // Usernames and follows (Followers P6a T1).
     await client.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(30)');
     await client.query('CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx ON users (lower(username)) WHERE username IS NOT NULL');
+    await client.query('CREATE INDEX IF NOT EXISTS users_username_pattern_idx ON users (lower(username) text_pattern_ops)');
     await client.query(`CREATE TABLE IF NOT EXISTS follows (
       follower_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       followed_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,

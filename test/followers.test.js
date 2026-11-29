@@ -608,4 +608,51 @@ test('followers', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, async (t) =>
       [{ username: 'wild_target', display_name: 'Test User' }]
     );
   });
+
+  await t.test('S2, S3, S4, S6: guests get 200 [] on read endpoints and 403 on write endpoints', async () => {
+    const guest = await guestSignIn();
+
+    for (const endpoint of ['/users/search?q=a', '/follows/requests', '/followers', '/following']) {
+      const res = await api('GET', endpoint, guest);
+      assert.equal(res.status, 200, `GET ${endpoint} should return 200 for guest`);
+      assert.deepEqual(res.body, []);
+    }
+
+    const writeChecks = [
+      ['DELETE', '/follows/wild_target'],
+      ['POST', '/follows/requests/wild_target/approve'],
+      ['POST', '/follows/requests/wild_target/reject'],
+      ['DELETE', '/followers/wild_target'],
+    ];
+    for (const [method, endpoint] of writeChecks) {
+      const res = await api(method, endpoint, guest);
+      assert.equal(res.status, 403, `${method} ${endpoint} should return 403 for guest`);
+      assert.equal(typeof res.body?.error, 'string');
+    }
+  });
+
+  await t.test('S3: POST /follows rejects missing, empty, and non-string usernames with 422 and creates no row', async () => {
+    const requester = await createUserWithUsername('r3_req@example.test', 'r3_requester', 'Req', 'User');
+    const target = await createUserWithUsername('r3_target@example.test', 'r3_target', 'Target', 'User');
+
+    const invalidPayloads = [
+      undefined,
+      {},
+      { username: '' },
+      { username: '   ' },
+      { username: null },
+      { username: 123 },
+      { username: ['r3_target'] },
+      { username: { name: 'r3_target' } },
+    ];
+
+    for (const payload of invalidPayloads) {
+      const res = await api('POST', '/follows', requester, payload);
+      assert.equal(res.status, 422, `expected 422 for ${JSON.stringify(payload)}`);
+      assert.equal(typeof res.body?.error, 'string');
+    }
+
+    assert.deepEqual((await api('GET', '/following', requester)).body, []);
+    assert.deepEqual((await api('GET', '/follows/requests', target)).body, []);
+  });
 });

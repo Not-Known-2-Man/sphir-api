@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS users (
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(30);
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx ON users (lower(username)) WHERE username IS NOT NULL;
+CREATE INDEX IF NOT EXISTS users_username_pattern_idx ON users (lower(username) text_pattern_ops);
 
 CREATE TABLE IF NOT EXISTS folders (
   id          SERIAL       PRIMARY KEY,
