@@ -278,7 +278,7 @@ test('follower visibility', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, as
       assert.equal(profile.status, 200, `${label}: profile status`);
       assert.deepEqual(
         Object.keys(profile.body).sort(),
-        ['collections', 'display_name', 'follow_status', 'followers_count', 'following_count', 'username'],
+        ['collections', 'display_name', 'follow_status', 'followers_count', 'following_count', 'next_offset', 'username'],
         `${label}: profile keys`
       );
       assert.equal(profile.body.username, 'olivia');
