@@ -447,8 +447,58 @@ app.get('/api/v1/users/get_businesses', authenticate, async (req, res, next) => 
     const offset  = (page - 1) * perPage;
 
     const { rows } = await query(
-      `${BUSINESS_SELECT} WHERE b.user_id = ? ORDER BY b.created_at DESC, b.id DESC LIMIT ? OFFSET ?`,
+      `${BUSINESS_SELECT} WHERE b.user_id = ? AND b.clip_expires_at IS NULL ORDER BY b.created_at DESC, b.id DESC LIMIT ? OFFSET ?`,
       [req.user.id, perPage, offset]
+    );
+    res.json(rows.map(formatBusiness));
+  } catch (err) { next(err); }
+});
+
+const CLIP_LIFETIME = '30 days';
+
+// Deletes expired clips with the same cleanup as DELETE /businesses/:id; userId limits it to one user.
+async function sweepExpiredClips(userId = null) {
+  let client;
+  let removed = [];
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const { rows: expired } = await client.query(
+      `SELECT id FROM businesses
+       WHERE clip_expires_at <= now() AND ($1::int IS NULL OR user_id = $1)
+       FOR UPDATE SKIP LOCKED`, [userId]);
+    const ids = expired.map(r => r.id);
+    if (ids.length) {
+      await client.query(
+        "DELETE FROM related_links WHERE card_id = ANY($1::int[]) OR (target_kind = 'card' AND target_id = ANY($1::int[]))", [ids]);
+      ({ rows: removed } = await client.query(
+        'DELETE FROM businesses WHERE id = ANY($1::int[]) RETURNING og_image, user_id', [ids]));
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client?.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client?.release();
+  }
+  for (const row of removed) {
+    try {
+      await deleteImageIfOrphan(row.og_image, row.user_id);
+    } catch (cleanupErr) {
+      console.warn(`[images] orphan cleanup failed: ${cleanupErr?.message || cleanupErr}`);
+    }
+  }
+  return removed.length;
+}
+
+// GET /api/v1/clips — the user's live clips, newest first. Expired ones are deleted first.
+app.get('/api/v1/clips', authenticate, async (req, res, next) => {
+  try {
+    if (req.user.is_guest) return res.json([]);
+    await sweepExpiredClips(req.user.id);
+    const { rows } = await query(
+      `${BUSINESS_SELECT} WHERE b.user_id = ? AND b.clip_expires_at IS NOT NULL ORDER BY b.created_at DESC, b.id DESC`,
+      [req.user.id]
     );
     res.json(rows.map(formatBusiness));
   } catch (err) { next(err); }
@@ -463,8 +513,10 @@ function contentKindAllowed(kind) {
 app.post('/api/v1/businesses', authenticate, requireUser, async (req, res, next) => {
   try {
     const { title, description = '', website = '', email = '',
-            tags = [], folder_id = null, og_image, price, site, published, is_private, content_kind } = req.body;
+            tags = [], folder_id = null, og_image, price, site, published, is_private, content_kind, clip } = req.body;
     if (!title) return res.status(422).json({ error: 'title is required' });
+    const isClip = clip === true;
+    if (isClip && folder_id) return res.status(422).json({ error: 'A clip cannot be in a collection' });
     if (!contentKindAllowed(content_kind)) return res.status(400).json({ error: 'Invalid content_kind' });
     if (!(await folderAllowed(folder_id, req.user.id))) {
       return res.status(422).json({ error: 'Folder not found' });
@@ -478,10 +530,13 @@ app.post('/api/v1/businesses', authenticate, requireUser, async (req, res, next)
     }
 
     const { rows: [row] } = await query(
-      `INSERT INTO businesses (user_id, folder_id, title, description, website, email, tags, og_image, price, link_key, site, published, is_private, content_kind)
-       VALUES (?, COALESCE(?::int, (SELECT id FROM folders WHERE user_id = ? AND is_default)), ?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *`,
+      `INSERT INTO businesses (user_id, folder_id, title, description, website, email, tags, og_image, price, link_key, site, published, is_private, content_kind, clip_expires_at)
+       VALUES (?, CASE WHEN ?::boolean THEN NULL ELSE COALESCE(?::int, (SELECT id FROM folders WHERE user_id = ? AND is_default)) END,
+               ?,?,?,?,?,?,?,?,?,?,?,?,
+               CASE WHEN ?::boolean THEN now() + ?::interval END) RETURNING *`,
       // A new card is private unless the client explicitly sends false (card privacy S1).
-      [req.user.id, folder_id || null, req.user.id, shorten(title, MAX_TITLE), description, website, email, tagsJson, ogImageUrl, sanitizePrice(price), linkKey(website), sanitizeSite(site), sanitizePublished(published), is_private !== false, content_kind ?? null]
+      // A clip goes in no collection and expires after CLIP_LIFETIME.
+      [req.user.id, isClip, folder_id || null, req.user.id, shorten(title, MAX_TITLE), description, website, email, tagsJson, ogImageUrl, sanitizePrice(price), linkKey(website), sanitizeSite(site), sanitizePublished(published), is_private !== false, content_kind ?? null, isClip, CLIP_LIFETIME]
     );
     res.status(201).json(formatBusiness(row));
   } catch (err) { next(err); }
@@ -522,6 +577,8 @@ app.put('/api/v1/businesses/:id', authenticate, requireUser, async (req, res, ne
          email       = COALESCE(?, email),
          tags        = COALESCE(?, tags),
          folder_id   = COALESCE(?, folder_id),
+         -- A collection turns a clip into a True Card.
+         clip_expires_at = CASE WHEN ?::int IS NULL THEN clip_expires_at END,
          og_image    = COALESCE(?, og_image),
          price       = COALESCE(?, price),
          link_key    = COALESCE(?, link_key),
@@ -532,7 +589,7 @@ app.put('/api/v1/businesses/:id', authenticate, requireUser, async (req, res, ne
          content_kind = CASE WHEN ?::boolean THEN ?::text ELSE content_kind END
        WHERE id = ? AND user_id = ?`,
       // Only a boolean changes the lock; anything else keeps it.
-      [typeof title === 'string' ? shorten(title, MAX_TITLE) : title, description, website, email, tagsJson, folder_id || null, ogImage, priceVal, linkKeyVal, siteVal, publishedVal, typeof is_private === 'boolean' ? is_private : null, content_kind !== undefined, content_kind ?? null, id, req.user.id]
+      [typeof title === 'string' ? shorten(title, MAX_TITLE) : title, description, website, email, tagsJson, folder_id || null, folder_id || null, ogImage, priceVal, linkKeyVal, siteVal, publishedVal, typeof is_private === 'boolean' ? is_private : null, content_kind !== undefined, content_kind ?? null, id, req.user.id]
     );
     const card = await loadBusiness(id, req.user.id);
     if (!card) return res.status(404).json({ error: 'Business not found' });
@@ -574,7 +631,8 @@ app.put('/api/v1/businesses/:id/folders', authenticate, requireUser, async (req,
 
     await client.query('BEGIN');
     const updated = await client.query(
-      'UPDATE businesses SET folder_id = $1 WHERE id = $2 AND user_id = $3', [folderIds[0] ?? null, id, req.user.id]
+      // Saving to collections turns a clip into a True Card.
+      'UPDATE businesses SET folder_id = $1, clip_expires_at = NULL WHERE id = $2 AND user_id = $3', [folderIds[0] ?? null, id, req.user.id]
     );
     if (!updated.rowCount) {
       await client.query('ROLLBACK');
@@ -809,10 +867,15 @@ app.post('/api/v1/share', authenticate, requireUser, async (req, res, next) => {
     client = await pool.connect();
     await client.query('BEGIN');
     const { rows: [owned] } = await client.query(
-      `SELECT id FROM ${table} WHERE id = $1 AND user_id = $2 FOR UPDATE`, [id, req.user.id]);
+      `SELECT ${kind === 'card' ? 'clip_expires_at' : 'NULL'} AS clip_expires_at FROM ${table} WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [id, req.user.id]);
     if (!owned) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Not found' });
+    }
+    if (owned.clip_expires_at) {
+      await client.query('ROLLBACK');
+      return res.status(422).json({ error: 'Save the clip to a collection before sharing it' });
     }
     if (make_public === true) {
       if (kind === 'collection') {
@@ -919,6 +982,10 @@ async function validateRelatedMutation(db, body, userId, { lock = false } = {}) 
   if (!(await ownsItem(db, 'card', storedCardId, userId, lock)) || !(await ownsItem(db, target_kind, storedTargetId, userId, lock))) {
     return { status: 404, body: { error: 'Not found' } };
   }
+  const cardIds = target_kind === 'card' ? [cardId, targetId] : [cardId];
+  const { rows: clips } = await db.query(
+    'SELECT 1 FROM businesses WHERE id = ANY($1::int[]) AND clip_expires_at IS NOT NULL', [cardIds]);
+  if (clips.length) return { status: 422, body: { error: 'Save the clip to a collection before relating it' } };
   return { cardId, targetKind: target_kind, targetId, storedCardId, storedTargetId };
 }
 
@@ -1841,6 +1908,9 @@ async function migrate() {
     await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT true');
     // Content kind: optional second label; existing cards have none.
     await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS content_kind TEXT');
+    // Temporary clips: a card in no collection that expires unless saved to a collection.
+    await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS clip_expires_at TIMESTAMPTZ');
+    await client.query('CREATE INDEX IF NOT EXISTS businesses_clip_expires_idx ON businesses (clip_expires_at) WHERE clip_expires_at IS NOT NULL');
     // Public share link: random token per shared card or collection, created on first share.
     await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS share_token TEXT UNIQUE');
     await client.query('ALTER TABLE folders ADD COLUMN IF NOT EXISTS share_token TEXT UNIQUE');
@@ -1921,7 +1991,7 @@ async function migrate() {
       );
       await client.query(
         `UPDATE businesses b SET folder_id = d.id
-         FROM folders d WHERE b.folder_id IS NULL AND d.user_id = b.user_id AND d.is_default`
+         FROM folders d WHERE b.folder_id IS NULL AND b.clip_expires_at IS NULL AND d.user_id = b.user_id AND d.is_default`
       );
       await client.query('COMMIT');
     } catch (err) {
@@ -1948,6 +2018,10 @@ module.exports = { app, migrate, pool };
 
 if (require.main === module) migrate().then(() => app.listen(PORT, () => {
   console.log(`✓ Sphir API running on http://localhost:${PORT}`);
+  // Expired clips are also swept when their owner lists them; this catches users who never come back.
+  const sweep = () => sweepExpiredClips().catch(err => console.warn(`[clips] sweep failed: ${err?.message || err}`));
+  sweep();
+  setInterval(sweep, 60 * 60 * 1000).unref();
   console.log('  Endpoints:');
   console.log('    POST   /api/v1/auth/sign_in');
   console.log('    POST   /api/v1/auth  (sign_up)');
@@ -1958,6 +2032,7 @@ if (require.main === module) migrate().then(() => app.listen(PORT, () => {
   console.log('    PUT    /api/v1/folders/:id');
   console.log('    DELETE /api/v1/folders/:id');
   console.log('    GET    /api/v1/users/get_businesses');
+  console.log('    GET    /api/v1/clips');
   console.log('    POST   /api/v1/businesses');
   console.log('    PUT    /api/v1/businesses/:id');
   console.log('    DELETE /api/v1/businesses/:id');

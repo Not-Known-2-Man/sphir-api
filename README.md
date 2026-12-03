@@ -107,10 +107,24 @@ cannot be deleted or renamed: `DELETE` and a `PUT` that changes its name answer 
 ### Businesses (Cards)
 ```
 GET    /api/v1/users/get_businesses?page=1&per_page=50
-POST   /api/v1/businesses       Body: { title, description, website, email, tags, folder_id, og_image, price, site, published, is_private, content_kind }
+POST   /api/v1/businesses       Body: { title, description, website, email, tags, folder_id, og_image, price, site, published, is_private, content_kind, clip? }
 PUT    /api/v1/businesses/:id   Body: { title?, description?, website?, tags?, folder_id?, og_image?, price?, site?, published?, is_private?, content_kind? }
 DELETE /api/v1/businesses/:id
+GET    /api/v1/clips
 ```
+
+### Temporary clips
+
+`POST /api/v1/businesses` with `clip: true` creates a clip: a card in no collection with
+`clip_expires_at` set 30 days out (`clip: true` plus a `folder_id` answers `422`
+`{"error":"A clip cannot be in a collection"}`). `GET /api/v1/clips` lists the user's live clips,
+newest first; `get_businesses`, collections, profiles and public links never include clips. Saving a
+clip to collections (`PUT /businesses/:id/folders`, or `PUT /businesses/:id` with `folder_id`) makes
+it a regular card and clears `clip_expires_at`. A clip cannot be shared (`422`
+`{"error":"Save the clip to a collection before sharing it"}`) or related (`422`
+`{"error":"Save the clip to a collection before relating it"}`). Expired clips are deleted, with the
+same cleanup as `DELETE`, when their owner lists clips and every hour while the server runs. Every
+card in a response includes `clip_expires_at` (`null` for regular cards).
 
 `site` is the page's site name (for example `"The Verge"`, trimmed, at most 100 characters) and
 `published` its publication date as `YYYY-MM-DD`; any other value is stored as `''`. Both come from
