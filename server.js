@@ -1904,6 +1904,14 @@ async function migrate() {
     await client.query("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS link_key TEXT NOT NULL DEFAULT ''");
     await client.query("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS site TEXT NOT NULL DEFAULT ''");
     await client.query("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS published TEXT NOT NULL DEFAULT ''");
+    // `website` also carries a card's text (iOS), which can be longer than the old VARCHAR(500).
+    // Checked first so later starts do not lock the table for nothing.
+    const { rows: [websiteColumn] } = await client.query(
+      "SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'businesses' AND column_name = 'website'"
+    );
+    if (websiteColumn?.data_type !== 'text') {
+      await client.query('ALTER TABLE businesses ALTER COLUMN website TYPE TEXT');
+    }
     // Card privacy: every card, existing ones included, starts locked.
     await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT true');
     // Content kind: optional second label; existing cards have none.
