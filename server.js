@@ -33,10 +33,11 @@ app.use(cors());
 // POST /api/v1/preview carries a page's HTML, so it gets its own larger body limit.
 const jsonBody = express.json();
 const previewBody = express.json({ limit: '2mb' });
-// POST /api/v1/images carries a 2 MB image as base64 (~2.8 MB). Only that route gets the larger limit;
+// These routes carry a 2 MB image as base64 (~2.8 MB). Only they get the larger limit;
 // a body over it is a validation error (422), like an image over 2 MB that fits.
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGES_PER_USER = 100;
+const IMAGE_BODY_PATHS = new Set(['/api/v1/images', '/api/v1/ai/card-from-image']);
 const imageBody = express.json({ limit: '3mb' });
 const imageBodyOr422 = (req, res, next) => imageBody(req, res, (err) => {
   if (err && err.type === 'entity.too.large') return res.status(422).json({ error: 'Image too large (max 2 MB)' });
@@ -44,7 +45,7 @@ const imageBodyOr422 = (req, res, next) => imageBody(req, res, (err) => {
 });
 app.use((req, res, next) => {
   if (req.path === '/api/v1/preview') return previewBody(req, res, next);
-  if (req.path === '/api/v1/images' && req.method === 'POST') return imageBodyOr422(req, res, next);
+  if (IMAGE_BODY_PATHS.has(req.path) && req.method === 'POST') return imageBodyOr422(req, res, next);
   return jsonBody(req, res, next);
 });
 
@@ -1720,12 +1721,8 @@ const AI_FALLBACK_CARD = {
   suggested_collection_id: null,
 };
 
-app.post('/api/v1/ai/card-from-text', authenticate, requireUser, async (req, res) => {
-  const { text } = req.body || {};
-  if (typeof text !== 'string' || !text.trim()) {
-    return res.status(422).json({ error: 'text is required' });
-  }
-
+// Shared by the AI card routes: daily limit, the user's collections, and an ai:false answer on any AI failure.
+async function answerWithAiCard(req, res, makeCard) {
   if (!process.env.ANTHROPIC_API_KEY || !takeAiCall(req.user.id)) {
     return res.json(AI_FALLBACK_CARD);
   }
@@ -1735,12 +1732,8 @@ app.post('/api/v1/ai/card-from-text', authenticate, requireUser, async (req, res
       'SELECT id, name FROM folders WHERE user_id = ?',
       [req.user.id]
     );
-    const aiResult = await aiCard.cardFromText(
-      {
-        text: text.trim().slice(0, 6000),
-        collections,
-        language: aiCard.languageFromAcceptLanguage(req.get('Accept-Language')),
-      },
+    const aiResult = await makeCard(
+      { collections, language: aiCard.languageFromAcceptLanguage(req.get('Accept-Language')) },
       { apiKey: process.env.ANTHROPIC_API_KEY }
     );
     if (aiResult) {
@@ -1755,10 +1748,27 @@ app.post('/api/v1/ai/card-from-text', authenticate, requireUser, async (req, res
       });
     }
   } catch (aiErr) {
-    console.warn(`[ai] cardFromText failed: ${aiErr?.message || aiErr}`);
+    console.warn(`[ai] ${req.path} failed: ${aiErr?.message || aiErr}`);
   }
 
   return res.json(AI_FALLBACK_CARD);
+}
+
+app.post('/api/v1/ai/card-from-text', authenticate, requireUser, async (req, res) => {
+  const { text } = req.body || {};
+  if (typeof text !== 'string' || !text.trim()) {
+    return res.status(422).json({ error: 'text is required' });
+  }
+  return answerWithAiCard(req, res, (input, opts) =>
+    aiCard.cardFromText({ ...input, text: text.trim().slice(0, 6000) }, opts));
+});
+
+// POST /api/v1/ai/card-from-image  { data: "data:image/jpeg;base64,..." } -> same answer as card-from-text.
+// The image goes to Claude and is neither stored nor logged.
+app.post('/api/v1/ai/card-from-image', authenticate, requireUser, async (req, res) => {
+  const image = decodeImage(req.body && req.body.data);
+  if (image.error) return res.status(422).json({ error: image.error });
+  return answerWithAiCard(req, res, (input, opts) => aiCard.cardFromImage({ ...input, image }, opts));
 });
 
 // ── Images ────────────────────────────────────────────────────────────────────
@@ -1843,20 +1853,26 @@ async function copyInstagramCover(url, userId, req) {
   }
 }
 
+// A "data:<mime>;base64,..." image -> { mime, bytes }, or { error } when it is not acceptable.
+function decodeImage(raw) {
+  if (typeof raw !== 'string') return { error: 'Image data required' };
+  const m = /^data:([a-zA-Z0-9.+\/-]+);base64,([A-Za-z0-9+\/]*={0,2})$/.exec(raw);
+  if (!m) return { error: 'Invalid image data' };
+  const mime = m[1].toLowerCase();
+  if (!IMAGE_MAGIC[mime]) return { error: 'Unsupported image type (use JPEG, PNG or WebP)' };
+  if (m[2].length % 4 !== 0) return { error: 'Invalid image data' };
+  const bytes = Buffer.from(m[2], 'base64');
+  if (bytes.length > MAX_IMAGE_BYTES) return { error: 'Image too large (max 2 MB)' };
+  if (!IMAGE_MAGIC[mime](bytes)) return { error: 'Image content does not match its type' };
+  return { mime, bytes };
+}
+
 // POST /api/v1/images  { data: "data:image/jpeg;base64,..." } -> 201 { id, url }
 app.post('/api/v1/images', authenticate, requireUser, async (req, res, next) => {
   const reject = (error) => res.status(422).json({ error });
   try {
-    const raw = req.body && req.body.data;
-    if (typeof raw !== 'string') return reject('Image data required');
-    const m = /^data:([a-zA-Z0-9.+\/-]+);base64,([A-Za-z0-9+\/]*={0,2})$/.exec(raw);
-    if (!m) return reject('Invalid image data');
-    const mime = m[1].toLowerCase();
-    if (!IMAGE_MAGIC[mime]) return reject('Unsupported image type (use JPEG, PNG or WebP)');
-    if (m[2].length % 4 !== 0) return reject('Invalid image data');
-    const bytes = Buffer.from(m[2], 'base64');
-    if (bytes.length > MAX_IMAGE_BYTES) return reject('Image too large (max 2 MB)');
-    if (!IMAGE_MAGIC[mime](bytes)) return reject('Image content does not match its type');
+    const { mime, bytes, error } = decodeImage(req.body && req.body.data);
+    if (error) return reject(error);
     const { rows: [{ n }] } = await query('SELECT count(*)::int AS n FROM images WHERE user_id = ?', [req.user.id]);
     if (n >= MAX_IMAGES_PER_USER) return reject('Image limit reached (100 per account)');
     const id = uuidv4();
@@ -2047,6 +2063,7 @@ if (require.main === module) migrate().then(() => app.listen(PORT, () => {
   console.log('    PUT    /api/v1/businesses/:id/folders');
   console.log('    GET    /api/v1/preview');
   console.log('    POST   /api/v1/preview');
+  console.log('    POST   /api/v1/ai/card-from-image');
   console.log('    POST   /api/v1/images');
   console.log('    GET    /api/v1/images/:id  (public)');
 })).catch((err) => {
