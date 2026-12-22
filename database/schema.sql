@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS businesses (
   folder_id   INT                   REFERENCES folders(id) ON DELETE SET NULL,
   title       VARCHAR(255) NOT NULL,
   description TEXT         NOT NULL,
-  website     VARCHAR(500) NOT NULL DEFAULT '',
+  website     TEXT         NOT NULL DEFAULT '',
   email       VARCHAR(255) NOT NULL DEFAULT '',
   tags        JSONB        NOT NULL,
   og_image    TEXT         NOT NULL DEFAULT '',
