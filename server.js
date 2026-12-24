@@ -1531,7 +1531,8 @@ app.post('/api/v1/reports', authenticate, requireUser, async (req, res, next) =>
 
   try {
     const target = await findUserByUsername(pool, username);
-    if (!target || await isBlockedBetween(pool, req.user.id, target.id)) {
+    // A block hides content, but it must not stop a report: the person can still be reported, whoever blocked first.
+    if (!target || (hasCollection && await isBlockedBetween(pool, req.user.id, target.id))) {
       return res.status(404).json({ error: 'Not found' });
     }
 

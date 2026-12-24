@@ -263,6 +263,47 @@ test('reports (S3)', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, async (t)
     }
   });
 
+  await t.test('hide refuses a closed report and leaves the content visible', async () => {
+    const reporter = await createUser('closed_r@example.com', 'closed_r');
+    const owner = await createUser('closed_o@example.com', 'closed_o');
+    const col = (await api('POST', '/folders', owner, { name: 'Closed', description: '', privacy: 'public' })).body.id;
+    const id = (await api('POST', '/reports', reporter, { username: 'closed_o', collection_id: col, reason: 'spam' })).body.id;
+    await dismissReport(id, pool);
+
+    await assert.rejects(hideReport(id, pool), /not open/);
+    assert.equal((await api('GET', `/users/closed_o/collections/${col}`, reporter)).status, 200);
+    assert.equal((await pool.query('SELECT status FROM reports WHERE id = $1', [id])).rows[0].status, 'dismissed');
+  });
+
+  await t.test('a block in either direction still allows reporting the person, never their content', async () => {
+    const victim = await createUser('blk_v@example.com', 'blk_v');
+    const abuser = await createUser('blk_a@example.com', 'blk_a', 'Secret', 'Name');
+    const col = (await api('POST', '/folders', abuser, { name: 'Visible', description: '', privacy: 'public' })).body.id;
+    const profile = { username: 'blk_a', reason: 'harassment' };
+
+    for (const [blocker, blocked] of [[abuser, 'blk_v'], [victim, 'blk_a']]) {
+      assert.equal((await api('POST', '/blocks', blocker, { username: blocked })).status, 201);
+      const created = await api('POST', '/reports', victim, profile);
+      assert.equal(created.status, 201);
+      assert.deepEqual(Object.keys(created.body), ['id'], 'the answer says nothing about the person');
+      assert.deepEqual(await api('POST', '/reports', victim, profile), { status: 200, body: created.body });
+      assert.equal((await api('POST', '/reports', victim, { ...profile, collection_id: col })).status, 404);
+      const { rows: [stored] } = await pool.query('SELECT target_type, reported_title FROM reports WHERE id = $1', [created.body.id]);
+      assert.deepEqual(stored, { target_type: 'profile', reported_title: 'Secret Name' });
+      await dismissReport(created.body.id, pool);
+      assert.equal((await api('DELETE', `/blocks/${blocked}`, blocker)).status, 204);
+    }
+  });
+
+  await t.test('the list shows no control or invisible formatting characters', async () => {
+    const reporter = await createUser('fmt_r@example.com', 'fmt_r');
+    await createUser('fmt_o@example.com', 'fmt_o');
+    await api('POST', '/reports', reporter, { username: 'fmt_o', reason: 'spam', details: 'abc\u202Edef\u200Bghi\u001B[2Jend' });
+    const out = execFileSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'reports.js'), 'list'], { encoding: 'utf8' });
+    assert.match(out, /abc def ghi \[2Jend/);
+    assert.doesNotMatch(out, /[\p{Cf}\u001B]/u);
+  });
+
   await t.test('text the database cannot store is a 422', async () => {
     const reporter = await createUser('nul_r@example.com', 'nul_r');
     await createUser('nul_o@example.com', 'nul_o');

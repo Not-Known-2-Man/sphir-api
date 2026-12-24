@@ -235,6 +235,7 @@ POST   /api/v1/reports           Body: { username, collection_id?, card_id?, rea
 ```
 
 - `reason` must be one of `spam`, `harassment`, `sexual`, `violence`, `illegal`, `other`; `details` is optional (max 1000 chars). `card_id` requires `collection_id`. Invalid bodies return `422`; guests get `403`; targets the caller cannot see return `404`.
+- A block in either direction does not stop a report about the person (without `collection_id`); their collections and cards return `404`.
 - Reporting the same target again while the first report is `open` returns the existing report with `200 { id }`.
 - The target's title or name is copied into the report, and reports survive deletion of the reported card or collection. Deleting an account removes reports it made and reports about it.
 
@@ -245,7 +246,7 @@ node scripts/reports.js hide <reportId>
 node scripts/reports.js dismiss <reportId>
 ```
 
-- `hide` sets `hidden_at` on the reported card, collection, or (for a profile report) all collections of that user, and closes the report as `hidden`. Hidden content is visible only to its owner (not in profiles, collections, public share links, or "Already on Sphir"). `dismiss` closes the report as `dismissed`.
+- `hide` sets `hidden_at` on the reported card; on the reported collection and every card in it, also where those cards are in other collections; or, for a profile report, on all collections and cards of that user. It closes the report as `hidden`. Hidden content is visible only to its owner (not in profiles, collections, public share links, or "Already on Sphir"). `dismiss` closes the report as `dismissed`. Both accept only open reports, and there is no command to show hidden content again.
 
 ### Content kind
 

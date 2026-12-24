@@ -42,6 +42,7 @@ async function hideReport(reportId, db = pool) {
       await client.query('ROLLBACK');
       throw new Error(`Report ${id} not found`);
     }
+    if (report.status !== 'open') throw new Error(`Report ${id} is not open (${report.status})`);
 
     // The cards are hidden with their collection: otherwise the owner shows them again by moving them.
     if (report.target_type === 'card' && report.card_id) {
@@ -90,8 +91,8 @@ async function dismissReport(reportId, db = pool) {
   return updated;
 }
 
-// Titles and details are written by users: no control characters may reach the operator's terminal.
-const printable = (text) => String(text ?? '').replace(/\p{Cc}+/gu, ' ');
+// Titles and details are written by users: no control or invisible formatting characters may reach the operator's terminal.
+const printable = (text) => String(text ?? '').replace(/[\p{Cc}\p{Cf}]+/gu, ' ');
 
 async function main() {
   const [cmd, arg] = process.argv.slice(2);
