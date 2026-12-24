@@ -184,14 +184,57 @@ test('blocks (S2)', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, async (t) 
     assert.equal(rows.length, 0);
   });
 
+  await t.test('a block hides the other user from "Already on Sphir" in both directions', async () => {
+    const a = await createUser('saved_a@example.com', 'saved_a');
+    const b = await createUser('saved_b@example.com', 'saved_b');
+    const c = await createUser('saved_c@example.com', 'saved_c');
+    const website = 'https://example.com/saved-by-a';
+    const col = (await api('POST', '/folders', a, { name: 'Open', description: '', privacy: 'public' })).body;
+    assert.equal((await api('POST', '/businesses', a, {
+      title: 'Title by A', description: 'Text by A', website, folder_id: col.id, is_private: false,
+    })).status, 201);
+    const seenBy = async (headers) => {
+      const res = await api('POST', '/preview', headers, { url: website, html: '<title>Page</title>', ai: false });
+      assert.equal(res.status, 200);
+      return res.body.already_on_sphir;
+    };
+
+    assert.equal((await seenBy(b)).title, 'Title by A');
+    assert.equal((await api('POST', '/blocks', a, { username: 'saved_b' })).status, 201);
+    assert.equal(await seenBy(b), null, 'the blocked user');
+    assert.equal((await seenBy(c)).count, 1, 'anyone else');
+    assert.equal((await api('DELETE', '/blocks/saved_b', a)).status, 204);
+    assert.equal((await api('POST', '/blocks', b, { username: 'saved_a' })).status, 201);
+    assert.equal(await seenBy(b), null, 'the blocker');
+    assert.equal((await seenBy(a)).title, 'Title by A', 'their own card');
+  });
+
+  await t.test('someone who blocked the caller answers like an unknown user', async () => {
+    const a = await createUser('hides_a@example.com', 'hides_a');
+    const b = await createUser('hides_b@example.com', 'hides_b');
+    assert.equal((await api('POST', '/blocks', a, { username: 'hides_b' })).status, 201);
+
+    const unknown = await api('POST', '/blocks', b, { username: 'nobody_here' });
+    assert.deepEqual(await api('POST', '/blocks', b, { username: 'hides_a' }), unknown);
+    assert.deepEqual((await api('GET', '/blocks', b)).body, []);
+    assert.equal((await api('POST', '/blocks', a, { username: 'hides_b' })).status, 200, 'blocking again');
+  });
+
   await t.test('deleting an account removes its blocks', async () => {
     const u1 = await createUser('del1@example.com', 'del_u1');
     const u2 = await createUser('del2@example.com', 'del_u2');
-    assert.equal((await api('POST', '/blocks', u1, { username: 'del_u2' })).status, 201);
+    await createUser('del3@example.com', 'del_u3');
+    const remaining = async () => (await pool.query(
+      `SELECT count(*)::int AS n FROM blocks b
+       JOIN users u ON u.id IN (b.blocker_id, b.blocked_id) WHERE u.username IN ('del_u2', 'del_u3')`
+    )).rows[0].n;
+    // u1 is on both sides: blocked by u2, and blocking u3.
     assert.equal((await api('POST', '/blocks', u2, { username: 'del_u1' })).status, 201);
+    assert.equal((await api('POST', '/blocks', u1, { username: 'del_u3' })).status, 201);
+    assert.equal(await remaining(), 2);
 
     assert.equal((await api('DELETE', '/auth', u1, { password: PASSWORD })).status, 200);
-    const u2Blocks = await api('GET', '/blocks', u2);
-    assert.deepEqual(u2Blocks.body, []);
+    assert.deepEqual((await api('GET', '/blocks', u2)).body, []);
+    assert.equal(await remaining(), 0);
   });
 });

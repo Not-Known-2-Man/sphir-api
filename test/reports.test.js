@@ -208,6 +208,68 @@ test('reports (S3)', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, async (t)
     assert.deepEqual((await api('GET', '/users/own_u2/profile', viewer)).body.collections, []);
   });
 
+  await t.test('moving hidden content to a new collection does not show it again', async () => {
+    const reporter = await createUser('move_r@example.com', 'move_r');
+    const owner = await createUser('move_o@example.com', 'move_o');
+    const newCollection = async (name) =>
+      (await api('POST', '/folders', owner, { name, description: '', privacy: 'public' })).body.id;
+    const newCard = async (title, folder_id) =>
+      (await api('POST', '/businesses', owner, { title, description: '', website: '', folder_id, is_private: false })).body.id;
+    const titlesIn = async (id) =>
+      (await api('GET', `/users/move_o/collections/${id}`, reporter)).body.cards.map(c => c.title);
+
+    const reported = await newCollection('Reported');
+    const other = await newCollection('Other');
+    const inside = await newCard('Inside', reported);
+    const alsoInside = await newCard('Also inside', other);
+    assert.equal((await api('PUT', `/businesses/${alsoInside}/folders`, owner, { folder_ids: [other, reported] })).status, 200);
+    await newCard('Elsewhere', other);
+
+    const report = (await api('POST', '/reports', reporter, {
+      username: 'move_o', collection_id: reported, reason: 'spam',
+    })).body.id;
+    await hideReport(report, pool);
+    const fresh = await newCollection('Fresh');
+    assert.equal((await api('PUT', `/businesses/${inside}/folders`, owner, { folder_ids: [fresh] })).status, 200);
+    assert.deepEqual(await titlesIn(fresh), []);
+    assert.deepEqual(await titlesIn(other), ['Elsewhere']);
+
+    const profile = (await api('POST', '/reports', reporter, { username: 'move_o', reason: 'spam' })).body.id;
+    const elsewhere = (await pool.query("SELECT id FROM businesses WHERE title = 'Elsewhere'")).rows[0].id;
+    await hideReport(profile, pool);
+    const afterProfile = await newCollection('After the profile');
+    assert.equal((await api('PUT', `/businesses/${elsewhere}/folders`, owner, { folder_ids: [afterProfile] })).status, 200);
+    assert.deepEqual(await titlesIn(afterProfile), []);
+  });
+
+  await t.test('a report whose content is gone, or that is closed, says so', async () => {
+    const reporter = await createUser('gone_r@example.com', 'gone_r');
+    const owner = await createUser('gone_o@example.com', 'gone_o');
+    const col = (await api('POST', '/folders', owner, { name: 'Gone', description: '', privacy: 'public' })).body.id;
+    const card = (await api('POST', '/businesses', owner, {
+      title: 'Gone', description: '', website: '', folder_id: col, is_private: false,
+    })).body.id;
+    const body = { username: 'gone_o', collection_id: col, reason: 'spam' };
+    const onCard = (await api('POST', '/reports', reporter, { ...body, card_id: card })).body.id;
+    const onCollection = (await api('POST', '/reports', reporter, body)).body.id;
+    await api('DELETE', `/businesses/${card}`, owner);
+    await api('DELETE', `/folders/${col}`, owner);
+
+    for (const id of [onCard, onCollection]) {
+      await assert.rejects(hideReport(id, pool), /was deleted/);
+      assert.equal((await pool.query('SELECT status FROM reports WHERE id = $1', [id])).rows[0].status, 'open');
+      assert.equal((await dismissReport(id, pool)).status, 'dismissed');
+      await assert.rejects(dismissReport(id, pool), /not open/);
+    }
+  });
+
+  await t.test('text the database cannot store is a 422', async () => {
+    const reporter = await createUser('nul_r@example.com', 'nul_r');
+    await createUser('nul_o@example.com', 'nul_o');
+    const res = await api('POST', '/reports', reporter, { username: 'nul_o', reason: 'spam', details: 'a\u0000b' });
+    assert.equal(res.status, 422);
+  });
+
   await t.test('deleting an account removes reports it made and reports about it', async () => {
     const u1 = await createUser('delrep1@example.com', 'delrep_u1');
     const u2 = await createUser('delrep2@example.com', 'delrep_u2');

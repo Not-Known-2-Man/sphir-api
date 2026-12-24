@@ -43,12 +43,21 @@ async function hideReport(reportId, db = pool) {
       throw new Error(`Report ${id} not found`);
     }
 
+    // The cards are hidden with their collection: otherwise the owner shows them again by moving them.
     if (report.target_type === 'card' && report.card_id) {
       await client.query('UPDATE businesses SET hidden_at = COALESCE(hidden_at, now()) WHERE id = $1', [report.card_id]);
     } else if (report.target_type === 'collection' && report.collection_id) {
       await client.query('UPDATE folders SET hidden_at = COALESCE(hidden_at, now()) WHERE id = $1', [report.collection_id]);
+      await client.query(
+        `UPDATE businesses SET hidden_at = COALESCE(hidden_at, now())
+         WHERE folder_id = $1 OR id IN (SELECT business_id FROM business_folders WHERE folder_id = $1)`,
+        [report.collection_id]
+      );
     } else if (report.target_type === 'profile') {
       await client.query('UPDATE folders SET hidden_at = COALESCE(hidden_at, now()) WHERE user_id = $1', [report.reported_user_id]);
+      await client.query('UPDATE businesses SET hidden_at = COALESCE(hidden_at, now()) WHERE user_id = $1', [report.reported_user_id]);
+    } else {
+      throw new Error(`Nothing to hide: the ${report.target_type} of report ${id} was deleted. Dismiss the report instead.`);
     }
 
     const { rows: [updated] } = await client.query(
@@ -73,11 +82,11 @@ async function dismissReport(reportId, db = pool) {
   const { rows: [updated] } = await db.query(
     `UPDATE reports
      SET status = 'dismissed', closed_at = COALESCE(closed_at, now())
-     WHERE id = $1
+     WHERE id = $1 AND status = 'open'
      RETURNING *`,
     [id]
   );
-  if (!updated) throw new Error(`Report ${id} not found`);
+  if (!updated) throw new Error(`Report ${id} is not open`);
   return updated;
 }
 

@@ -756,6 +756,7 @@ const VISIBLE_TO_OTHERS = `(b.hidden_at IS NULL AND NOT b.is_private AND EXISTS 
 
 // The count covers every non-hidden user's cards (plus the viewer's own); the details come only from the
 // viewer's own card or a card visible to others. Without one the result is { count } alone.
+// Cards of someone in a block with the viewer, in either direction, count for nothing (S2).
 async function lookupSavedLink(url, viewerId) {
   try {
     const key = linkKey(url);
@@ -766,8 +767,9 @@ async function lookupSavedLink(url, viewerId) {
        WHERE b.link_key = ?
          AND (b.user_id = ?
               OR (b.hidden_at IS NULL
-                  AND (b.folder_id IS NULL OR EXISTS (SELECT 1 FROM folders f WHERE f.id = b.folder_id AND f.hidden_at IS NULL))))`,
-      [key, viewerId]
+                  AND (b.folder_id IS NULL OR EXISTS (SELECT 1 FROM folders f WHERE f.id = b.folder_id AND f.hidden_at IS NULL))))
+         AND ${notBlockedSql('?', 'b.user_id')}`,
+      [key, viewerId, viewerId, viewerId]
     );
     const count = rows[0]?.count || 0;
     if (count > 0) {
@@ -775,9 +777,10 @@ async function lookupSavedLink(url, viewerId) {
         `SELECT b.title, b.description, b.tags, b.og_image, b.price, b.content_kind
          FROM businesses b
          WHERE b.link_key = ? AND (b.user_id = ? OR ${VISIBLE_TO_OTHERS})
+           AND ${notBlockedSql('?', 'b.user_id')}
          ORDER BY (b.user_id = ?) DESC, b.created_at DESC, b.id DESC
          LIMIT 1`,
-        [key, viewerId, viewerId]
+        [key, viewerId, viewerId, viewerId, viewerId]
       );
       if (!recent) return { count };
       // The card type lives in a "_<type>" tag.
@@ -1429,7 +1432,14 @@ app.post('/api/v1/blocks', authenticate, requireUser, async (req, res, next) => 
       'SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE',
       [pairIds]
     );
-    if (lockedUsers.length < 2) {
+    // Someone who blocked the caller looks like an unknown user here too, unless already on the caller's list.
+    const { rows: [hiddenFromCaller] } = await client.query(
+      `SELECT 1 FROM blocks
+       WHERE blocker_id = $2 AND blocked_id = $1
+         AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = $1 AND blocked_id = $2)`,
+      [req.user.id, target.id]
+    );
+    if (lockedUsers.length < 2 || hiddenFromCaller) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'User not found' });
     }
@@ -1505,7 +1515,9 @@ app.post('/api/v1/reports', authenticate, requireUser, async (req, res, next) =>
   if (typeof reason !== 'string' || !REPORT_REASONS.has(reason)) {
     return res.status(422).json({ error: 'Invalid reason' });
   }
-  if (details !== undefined && details !== null && (typeof details !== 'string' || details.length > 1000)) {
+  // PostgreSQL text cannot hold a NUL character.
+  if (details !== undefined && details !== null
+      && (typeof details !== 'string' || details.length > 1000 || details.includes('\0'))) {
     return res.status(422).json({ error: 'details must be a string of at most 1000 characters' });
   }
   const hasCollection = collection_id !== undefined && collection_id !== null;
