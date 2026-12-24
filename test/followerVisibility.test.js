@@ -9,7 +9,8 @@ const baseTestDb = process.env.SPHIR_TEST_DB;
 const testDb = baseTestDb && `${baseTestDb}_followvis`;
 const PASSWORD = 'Password123!';
 const PRIVATE_KEYS = ['email', 'password_hash', 'token', 'uid'];
-const PUBLIC_CARD_KEYS = ['content_kind', 'description', 'image', 'price', 'published', 'site', 'tags', 'title', 'type', 'url'];
+// `id` is for POST /reports; public share pages do not have it (publicShare.test.js).
+const PUBLIC_CARD_KEYS = ['content_kind', 'description', 'id', 'image', 'price', 'published', 'site', 'tags', 'title', 'type', 'url'];
 const NOT_FOUND = { error: 'Not found' };
 
 test('follower visibility', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, async (t) => {
@@ -134,6 +135,7 @@ test('follower visibility', { skip: !baseTestDb && 'SPHIR_TEST_DB not set' }, as
     const tags = (card.tags || []).filter((t) => typeof t === 'string');
     const typeTag = tags.find((t) => t.length > 1 && t.startsWith('_'));
     return {
+      id: card.id,
       title: card.title,
       description: card.description,
       type: typeTag ? typeTag.slice(1) : '',

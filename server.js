@@ -748,23 +748,26 @@ const previewAgents = {
 // Card privacy S3: who besides the owner may see card `b`. The card must be unlocked and sit in
 // one of the owner's public collections (primary or extra). 'connections' needs followers (P6),
 // which do not exist yet, so it never grants access.
-const VISIBLE_TO_OTHERS = `(NOT b.is_private AND EXISTS (
+const VISIBLE_TO_OTHERS = `(b.hidden_at IS NULL AND NOT b.is_private AND EXISTS (
   SELECT 1 FROM folders f
-  WHERE f.user_id = b.user_id AND f.privacy = 'public'
+  WHERE f.user_id = b.user_id AND f.privacy = 'public' AND f.hidden_at IS NULL
     AND (f.id = b.folder_id
          OR f.id IN (SELECT bf.folder_id FROM business_folders bf WHERE bf.business_id = b.id))))`;
 
-// The count covers every user's cards (it reveals no content); the details come only from the
+// The count covers every non-hidden user's cards (plus the viewer's own); the details come only from the
 // viewer's own card or a card visible to others. Without one the result is { count } alone.
 async function lookupSavedLink(url, viewerId) {
   try {
     const key = linkKey(url);
     if (!key) return null;
     const { rows } = await query(
-      `SELECT count(DISTINCT user_id)::int AS count
-       FROM businesses
-       WHERE link_key = ?`,
-      [key]
+      `SELECT count(DISTINCT b.user_id)::int AS count
+       FROM businesses b
+       WHERE b.link_key = ?
+         AND (b.user_id = ?
+              OR (b.hidden_at IS NULL
+                  AND (b.folder_id IS NULL OR EXISTS (SELECT 1 FROM folders f WHERE f.id = b.folder_id AND f.hidden_at IS NULL))))`,
+      [key, viewerId]
     );
     const count = rows[0]?.count || 0;
     if (count > 0) {
@@ -834,8 +837,8 @@ const PUBLIC_CARD_COLUMNS = 'b.title, b.description, b.tags, b.content_kind, b.w
 async function shareState(db, kind, id, userId) {
   if (kind === 'collection') {
     const { rows: [f] } = await db.query(
-      'SELECT share_token, privacy FROM folders WHERE id = $1 AND user_id = $2', [id, userId]);
-    return f && { token: f.share_token, visible: f.privacy === 'public', collection: null };
+      'SELECT share_token, privacy, hidden_at FROM folders WHERE id = $1 AND user_id = $2', [id, userId]);
+    return f && { token: f.share_token, visible: f.privacy === 'public' && f.hidden_at === null, collection: null };
   }
   const { rows: [b] } = await db.query(
     `SELECT b.share_token, ${VISIBLE_TO_OTHERS} AS visible,
@@ -921,12 +924,12 @@ app.get('/api/v1/public/:token', async (req, res, next) => {
     const { rows: [folder] } = await query(
       `SELECT f.id, f.name, f.description, u.first_name, u.last_name
        FROM folders f JOIN users u ON u.id = f.user_id
-       WHERE f.share_token = ? AND f.privacy = 'public'`, [token]);
+       WHERE f.share_token = ? AND f.privacy = 'public' AND f.hidden_at IS NULL`, [token]);
     if (!folder) return notFound();
     const { rows: cards } = await query(
       `SELECT ${PUBLIC_CARD_COLUMNS}
        FROM businesses b
-       WHERE NOT b.is_private AND b.user_id = (SELECT user_id FROM folders WHERE id = ?)
+       WHERE b.hidden_at IS NULL AND NOT b.is_private AND b.user_id = (SELECT user_id FROM folders WHERE id = ?)
          AND (b.folder_id = ? OR b.id IN (SELECT bf.business_id FROM business_folders bf WHERE bf.folder_id = ?))
        ORDER BY b.created_at DESC, b.id DESC`, [folder.id, folder.id, folder.id]);
     res.json({
@@ -1155,6 +1158,20 @@ app.get('/api/v1/users/me', authenticate, requireUser, (req, res) => {
   });
 });
 
+// Shared block check for routes taking another user's username, and shared SQL condition for lists.
+async function isBlockedBetween(db, userA, userB) {
+  if (!userA || !userB || userA === userB) return false;
+  const { rows } = await db.query(
+    'SELECT 1 FROM blocks WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1) LIMIT 1',
+    [userA, userB]
+  );
+  return rows.length > 0;
+}
+
+function notBlockedSql(viewerParam, targetCol = 'u.id') {
+  return `NOT EXISTS (SELECT 1 FROM blocks blk WHERE (blk.blocker_id = ${viewerParam} AND blk.blocked_id = ${targetCol}) OR (blk.blocker_id = ${targetCol} AND blk.blocked_id = ${viewerParam}))`;
+}
+
 // GET /api/v1/users/search?q=
 app.get('/api/v1/users/search', authenticate, async (req, res, next) => {
   try {
@@ -1165,15 +1182,16 @@ app.get('/api/v1/users/search', authenticate, async (req, res, next) => {
 
     const escaped = prefix.replace(/[\\%_]/g, '\\$&');
     const { rows } = await query(
-      `SELECT username, first_name, last_name
-       FROM users
-       WHERE username IS NOT NULL
-         AND is_guest = false
-         AND id <> ?
-         AND lower(username) LIKE ? ESCAPE '\\'
-       ORDER BY username ASC
+      `SELECT u.username, u.first_name, u.last_name
+       FROM users u
+       WHERE u.username IS NOT NULL
+         AND u.is_guest = false
+         AND u.id <> ?
+         AND ${notBlockedSql('?', 'u.id')}
+         AND lower(u.username) LIKE ? ESCAPE '\\'
+       ORDER BY u.username ASC
        LIMIT 20`,
-      [req.user.id, `${escaped}%`]
+      [req.user.id, req.user.id, req.user.id, `${escaped}%`]
     );
     res.json(rows.map(u => ({
       username: u.username,
@@ -1203,7 +1221,7 @@ app.post('/api/v1/follows', authenticate, requireUser, async (req, res, next) =>
       'SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR KEY SHARE',
       [pairIds]
     );
-    if (lockedUsers.length < 2) {
+    if (lockedUsers.length < 2 || await isBlockedBetween(client, req.user.id, target.id)) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'User not found' });
     }
@@ -1246,7 +1264,9 @@ app.post('/api/v1/follows', authenticate, requireUser, async (req, res, next) =>
 app.delete('/api/v1/follows/:username', authenticate, requireUser, async (req, res, next) => {
   try {
     const target = await findUserByUsername(pool, req.params.username);
-    if (!target) return res.status(404).json({ error: 'Follow not found' });
+    if (!target || await isBlockedBetween(pool, req.user.id, target.id)) {
+      return res.status(404).json({ error: 'Follow not found' });
+    }
     const { rowCount } = await query(
       'DELETE FROM follows WHERE follower_id = ? AND followed_id = ?',
       [req.user.id, target.id]
@@ -1268,8 +1288,9 @@ app.get('/api/v1/follows/requests', authenticate, async (req, res, next) => {
          AND f.status = 'pending'
          AND u.username IS NOT NULL
          AND u.is_guest = false
+         AND ${notBlockedSql('?', 'u.id')}
        ORDER BY f.created_at DESC, u.username ASC`,
-      [req.user.id]
+      [req.user.id, req.user.id, req.user.id]
     );
     res.json(rows.map(r => ({
       username: r.username,
@@ -1283,7 +1304,9 @@ app.get('/api/v1/follows/requests', authenticate, async (req, res, next) => {
 app.post('/api/v1/follows/requests/:username/approve', authenticate, requireUser, async (req, res, next) => {
   try {
     const requester = await findUserByUsername(pool, req.params.username);
-    if (!requester) return res.status(404).json({ error: 'Follow request not found' });
+    if (!requester || await isBlockedBetween(pool, req.user.id, requester.id)) {
+      return res.status(404).json({ error: 'Follow request not found' });
+    }
     const { rows: [updated] } = await query(
       `UPDATE follows
        SET status = 'approved'
@@ -1305,7 +1328,9 @@ app.post('/api/v1/follows/requests/:username/approve', authenticate, requireUser
 app.post('/api/v1/follows/requests/:username/reject', authenticate, requireUser, async (req, res, next) => {
   try {
     const requester = await findUserByUsername(pool, req.params.username);
-    if (!requester) return res.status(404).json({ error: 'Follow request not found' });
+    if (!requester || await isBlockedBetween(pool, req.user.id, requester.id)) {
+      return res.status(404).json({ error: 'Follow request not found' });
+    }
     const { rowCount } = await query(
       `DELETE FROM follows
        WHERE follower_id = ? AND followed_id = ? AND status = 'pending'`,
@@ -1328,8 +1353,9 @@ app.get('/api/v1/followers', authenticate, async (req, res, next) => {
          AND f.status = 'approved'
          AND u.username IS NOT NULL
          AND u.is_guest = false
+         AND ${notBlockedSql('?', 'u.id')}
        ORDER BY f.created_at DESC, u.username ASC`,
-      [req.user.id]
+      [req.user.id, req.user.id, req.user.id]
     );
     res.json(rows.map(r => ({
       username: r.username,
@@ -1349,8 +1375,9 @@ app.get('/api/v1/following', authenticate, async (req, res, next) => {
        WHERE f.follower_id = ?
          AND u.username IS NOT NULL
          AND u.is_guest = false
+         AND ${notBlockedSql('?', 'u.id')}
        ORDER BY f.created_at DESC, u.username ASC`,
-      [req.user.id]
+      [req.user.id, req.user.id, req.user.id]
     );
     res.json(rows.map(r => ({
       username: r.username,
@@ -1364,7 +1391,9 @@ app.get('/api/v1/following', authenticate, async (req, res, next) => {
 app.delete('/api/v1/followers/:username', authenticate, requireUser, async (req, res, next) => {
   try {
     const follower = await findUserByUsername(pool, req.params.username);
-    if (!follower) return res.status(404).json({ error: 'Follower not found' });
+    if (!follower || await isBlockedBetween(pool, req.user.id, follower.id)) {
+      return res.status(404).json({ error: 'Follower not found' });
+    }
     const { rowCount } = await query(
       `DELETE FROM follows
        WHERE follower_id = ? AND followed_id = ? AND status = 'approved'`,
@@ -1372,6 +1401,209 @@ app.delete('/api/v1/followers/:username', authenticate, requireUser, async (req,
     );
     if (rowCount === 0) return res.status(404).json({ error: 'Follower not found' });
     res.status(204).end();
+  } catch (err) { next(err); }
+});
+
+// ── Blocks (S2) ───────────────────────────────────────────────────────────────
+
+// POST /api/v1/blocks { username }
+app.post('/api/v1/blocks', authenticate, requireUser, async (req, res, next) => {
+  const rawUsername = req.body?.username;
+  if (typeof rawUsername !== 'string' || !rawUsername.trim()) {
+    return res.status(422).json({ error: 'username is required' });
+  }
+  let client;
+  try {
+    const target = await findUserByUsername(pool, rawUsername);
+    if (!target) return res.status(404).json({ error: 'User not found' });
+    if (target.id === req.user.id) {
+      return res.status(422).json({ error: 'You cannot block yourself' });
+    }
+
+    client = await pool.connect();
+    await client.query('BEGIN');
+    // POST /follows locks the same rows FOR KEY SHARE, which only FOR UPDATE conflicts with: this waits
+    // for a follow in progress and removes it, and a later follow waits here and then sees the block.
+    const pairIds = [req.user.id, target.id].sort((a, b) => a - b);
+    const { rows: lockedUsers } = await client.query(
+      'SELECT id FROM users WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE',
+      [pairIds]
+    );
+    if (lockedUsers.length < 2) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const { rows: [created] } = await client.query(
+      `INSERT INTO blocks (blocker_id, blocked_id)
+       VALUES ($1, $2)
+       ON CONFLICT (blocker_id, blocked_id) DO NOTHING
+       RETURNING blocker_id`,
+      [req.user.id, target.id]
+    );
+    await client.query(
+      `DELETE FROM follows
+       WHERE (follower_id = $1 AND followed_id = $2)
+          OR (follower_id = $2 AND followed_id = $1)`,
+      [req.user.id, target.id]
+    );
+    await client.query('COMMIT');
+    res.status(created ? 201 : 200).json({
+      username: target.username,
+      display_name: displayName(target.first_name, target.last_name),
+    });
+  } catch (err) {
+    await client?.query('ROLLBACK').catch(() => {});
+    next(err);
+  } finally {
+    client?.release();
+  }
+});
+
+// DELETE /api/v1/blocks/:username
+app.delete('/api/v1/blocks/:username', authenticate, requireUser, async (req, res, next) => {
+  try {
+    const target = await findUserByUsername(pool, req.params.username);
+    if (target) {
+      await query('DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?', [req.user.id, target.id]);
+    }
+    res.status(204).end();
+  } catch (err) { next(err); }
+});
+
+// GET /api/v1/blocks
+app.get('/api/v1/blocks', authenticate, async (req, res, next) => {
+  try {
+    if (req.user.is_guest) return res.json([]);
+    const { rows } = await query(
+      `SELECT u.username, u.first_name, u.last_name
+       FROM blocks b
+       JOIN users u ON u.id = b.blocked_id
+       WHERE b.blocker_id = ?
+         AND u.username IS NOT NULL
+         AND u.is_guest = false
+       ORDER BY b.created_at DESC, u.username ASC`,
+      [req.user.id]
+    );
+    res.json(rows.map(r => ({
+      username: r.username,
+      display_name: displayName(r.first_name, r.last_name),
+    })));
+  } catch (err) { next(err); }
+});
+
+// ── Reports (S3) ──────────────────────────────────────────────────────────────
+
+const REPORT_REASONS = new Set(['spam', 'harassment', 'sexual', 'violence', 'illegal', 'other']);
+
+// POST /api/v1/reports { username, collection_id?, card_id?, reason, details? }
+app.post('/api/v1/reports', authenticate, requireUser, async (req, res, next) => {
+  const { username, collection_id, card_id, reason, details } = req.body || {};
+  if (typeof username !== 'string' || !username.trim()) {
+    return res.status(422).json({ error: 'username is required' });
+  }
+  if (typeof reason !== 'string' || !REPORT_REASONS.has(reason)) {
+    return res.status(422).json({ error: 'Invalid reason' });
+  }
+  if (details !== undefined && details !== null && (typeof details !== 'string' || details.length > 1000)) {
+    return res.status(422).json({ error: 'details must be a string of at most 1000 characters' });
+  }
+  const hasCollection = collection_id !== undefined && collection_id !== null;
+  const hasCard = card_id !== undefined && card_id !== null;
+  if (hasCollection && !isScalarValidId(collection_id)) {
+    return res.status(422).json({ error: 'Invalid collection_id' });
+  }
+  if (hasCard && (!hasCollection || !isScalarValidId(card_id))) {
+    return res.status(422).json({ error: 'card_id requires a valid collection_id' });
+  }
+
+  try {
+    const target = await findUserByUsername(pool, username);
+    if (!target || await isBlockedBetween(pool, req.user.id, target.id)) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+
+    const { allowedPrivacies } = await resolveViewerAccess(pool, req.user.id, target.id);
+    let targetType = 'profile';
+    let collectionId = null;
+    let cardId = null;
+    let reportedTitle = displayName(target.first_name, target.last_name) || target.username;
+
+    if (hasCollection) {
+      collectionId = Number(collection_id);
+      const { rows: [folder] } = await pool.query(
+        `SELECT id, name
+         FROM folders
+         WHERE id = $1 AND user_id = $2 AND privacy = ANY($3::text[])
+           AND (hidden_at IS NULL OR user_id = $4)`,
+        [collectionId, target.id, allowedPrivacies, req.user.id]
+      );
+      if (!folder) return res.status(404).json({ error: 'Not found' });
+      targetType = 'collection';
+      reportedTitle = folder.name;
+
+      if (hasCard) {
+        cardId = Number(card_id);
+        const { rows: [card] } = await pool.query(
+          `SELECT b.id, b.title
+           FROM businesses b
+           WHERE b.id = $1
+             AND b.user_id = $2
+             AND (b.hidden_at IS NULL OR b.user_id = $4)
+             AND NOT b.is_private
+             AND (b.folder_id = $3
+                  OR b.id IN (SELECT bf.business_id FROM business_folders bf WHERE bf.folder_id = $3))`,
+          [cardId, target.id, folder.id, req.user.id]
+        );
+        if (!card) return res.status(404).json({ error: 'Not found' });
+        targetType = 'card';
+        reportedTitle = card.title;
+      }
+    }
+
+    const findOpenReport = async () => {
+      if (targetType === 'profile') {
+        const { rows: [row] } = await pool.query(
+          `SELECT id FROM reports
+           WHERE reporter_id = $1 AND reported_user_id = $2 AND target_type = 'profile' AND status = 'open'`,
+          [req.user.id, target.id]
+        );
+        return row;
+      }
+      if (targetType === 'collection') {
+        const { rows: [row] } = await pool.query(
+          `SELECT id FROM reports
+           WHERE reporter_id = $1 AND collection_id = $2 AND target_type = 'collection' AND status = 'open'`,
+          [req.user.id, collectionId]
+        );
+        return row;
+      }
+      const { rows: [row] } = await pool.query(
+        `SELECT id FROM reports
+         WHERE reporter_id = $1 AND card_id = $2 AND target_type = 'card' AND status = 'open'`,
+        [req.user.id, cardId]
+      );
+      return row;
+    };
+
+    const existing = await findOpenReport();
+    if (existing) return res.status(200).json({ id: existing.id });
+
+    try {
+      const { rows: [created] } = await pool.query(
+        `INSERT INTO reports (reporter_id, reported_user_id, target_type, collection_id, card_id, reported_title, reason, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING id`,
+        [req.user.id, target.id, targetType, collectionId, cardId, reportedTitle, reason, details || '']
+      );
+      return res.status(201).json({ id: created.id });
+    } catch (err) {
+      if (err?.code === '23505') {
+        const dup = await findOpenReport();
+        if (dup) return res.status(200).json({ id: dup.id });
+      }
+      throw err;
+    }
   } catch (err) { next(err); }
 });
 
@@ -1408,7 +1640,9 @@ app.get('/api/v1/users/:username/profile', authenticate, requireUser, async (req
     if (offset === null) return res.status(422).json({ error: 'offset must be a non-negative integer' });
 
     const target = await findUserByUsername(pool, req.params.username);
-    if (!target) return res.status(404).json({ error: 'Not found' });
+    if (!target || await isBlockedBetween(pool, req.user.id, target.id)) {
+      return res.status(404).json({ error: 'Not found' });
+    }
 
     const { followStatus, allowedPrivacies } = await resolveViewerAccess(pool, req.user.id, target.id);
 
@@ -1426,6 +1660,7 @@ app.get('/api/v1/users/:username/profile', authenticate, requireUser, async (req
               (SELECT COUNT(*)::int
                FROM businesses b
                WHERE NOT b.is_private
+                 AND (b.hidden_at IS NULL OR b.user_id = $5)
                  AND b.user_id = f.user_id
                  AND (b.folder_id = f.id
                       OR b.id IN (SELECT bf.business_id FROM business_folders bf WHERE bf.folder_id = f.id))
@@ -1433,9 +1668,10 @@ app.get('/api/v1/users/:username/profile', authenticate, requireUser, async (req
        FROM folders f
        WHERE f.user_id = $1
          AND f.privacy = ANY($2::text[])
+         AND (f.hidden_at IS NULL OR f.user_id = $5)
        ORDER BY f.created_at ASC, f.id ASC
        LIMIT $3 OFFSET $4`,
-      [target.id, allowedPrivacies, limit + 1, offset]
+      [target.id, allowedPrivacies, limit + 1, offset, req.user.id]
     );
     const hasMore = collections.length > limit;
     if (hasMore) collections.pop();
@@ -1456,27 +1692,31 @@ app.get('/api/v1/users/:username/profile', authenticate, requireUser, async (req
 app.get('/api/v1/users/:username/collections/:id', authenticate, requireUser, async (req, res, next) => {
   try {
     const target = await findUserByUsername(pool, req.params.username);
-    if (!target) return res.status(404).json({ error: 'Not found' });
+    if (!target || await isBlockedBetween(pool, req.user.id, target.id)) {
+      return res.status(404).json({ error: 'Not found' });
+    }
 
     const { allowedPrivacies } = await resolveViewerAccess(pool, req.user.id, target.id);
 
     const { rows: [folder] } = await pool.query(
       `SELECT id, name, privacy
        FROM folders
-       WHERE id = $1 AND user_id = $2 AND privacy = ANY($3::text[])`,
-      [req.params.id, target.id, allowedPrivacies]
+       WHERE id = $1 AND user_id = $2 AND privacy = ANY($3::text[])
+         AND (hidden_at IS NULL OR user_id = $4)`,
+      [req.params.id, target.id, allowedPrivacies, req.user.id]
     );
     if (!folder) return res.status(404).json({ error: 'Not found' });
 
     const { rows: cards } = await pool.query(
-      `SELECT ${PUBLIC_CARD_COLUMNS}
+      `SELECT b.id, ${PUBLIC_CARD_COLUMNS}
        FROM businesses b
        WHERE NOT b.is_private
+         AND (b.hidden_at IS NULL OR b.user_id = $3)
          AND b.user_id = $1
          AND (b.folder_id = $2
               OR b.id IN (SELECT bf.business_id FROM business_folders bf WHERE bf.folder_id = $2))
        ORDER BY b.created_at DESC, b.id DESC`,
-      [target.id, folder.id]
+      [target.id, folder.id, req.user.id]
     );
 
     res.json({
@@ -1485,7 +1725,8 @@ app.get('/api/v1/users/:username/collections/:id', authenticate, requireUser, as
         name: folder.name,
         privacy: folder.privacy,
       },
-      cards: cards.map(publicCard),
+      // The id is what POST /reports needs; public share pages do not send it.
+      cards: cards.map(row => ({ id: row.id, ...publicCard(row) })),
     });
   } catch (err) { next(err); }
 });
@@ -1535,7 +1776,8 @@ async function finishPreview(req, url, meta, html = '', precomputedAlreadyOnSphi
     };
   }
 
-  if (process.env.ANTHROPIC_API_KEY && takeAiCall(req.user.id)) {
+  const skipAi = req.method === 'GET' ? req.query?.ai === 'false' : req.body?.ai === false;
+  if (!skipAi && process.env.ANTHROPIC_API_KEY && takeAiCall(req.user.id)) {
     try {
       const { rows: collections } = await query(
         'SELECT id, name FROM folders WHERE user_id = ?',
@@ -1979,6 +2221,34 @@ async function migrate() {
       CHECK (follower_id <> followed_id)
     )`);
     await client.query('CREATE INDEX IF NOT EXISTS follows_followed_status_idx ON follows (followed_id, status)');
+    // Hidden content (S3), user blocks (S2), and content reports (S3).
+    await client.query('ALTER TABLE businesses ADD COLUMN IF NOT EXISTS hidden_at TIMESTAMPTZ');
+    await client.query('ALTER TABLE folders ADD COLUMN IF NOT EXISTS hidden_at TIMESTAMPTZ');
+    await client.query(`CREATE TABLE IF NOT EXISTS blocks (
+      blocker_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      blocked_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (blocker_id, blocked_id),
+      CHECK (blocker_id <> blocked_id)
+    )`);
+    await client.query('CREATE INDEX IF NOT EXISTS blocks_blocked_idx ON blocks (blocked_id)');
+    await client.query(`CREATE TABLE IF NOT EXISTS reports (
+      id               SERIAL      PRIMARY KEY,
+      reporter_id      INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      reported_user_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      target_type      VARCHAR(20) NOT NULL CHECK (target_type IN ('profile', 'collection', 'card')),
+      collection_id    INT                  REFERENCES folders(id)    ON DELETE SET NULL,
+      card_id          INT                  REFERENCES businesses(id) ON DELETE SET NULL,
+      reported_title   TEXT        NOT NULL DEFAULT '',
+      reason           VARCHAR(30) NOT NULL CHECK (reason IN ('spam', 'harassment', 'sexual', 'violence', 'illegal', 'other')),
+      details          TEXT        NOT NULL DEFAULT '',
+      status           VARCHAR(20) NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'hidden', 'dismissed')),
+      created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+      closed_at        TIMESTAMPTZ
+    )`);
+    await client.query("CREATE UNIQUE INDEX IF NOT EXISTS reports_open_profile_uniq ON reports (reporter_id, reported_user_id) WHERE status = 'open' AND target_type = 'profile'");
+    await client.query("CREATE UNIQUE INDEX IF NOT EXISTS reports_open_collection_uniq ON reports (reporter_id, collection_id) WHERE status = 'open' AND target_type = 'collection' AND collection_id IS NOT NULL");
+    await client.query("CREATE UNIQUE INDEX IF NOT EXISTS reports_open_card_uniq ON reports (reporter_id, card_id) WHERE status = 'open' AND target_type = 'card' AND card_id IS NOT NULL");
     // Default "Unfiled Cards" collection (demo-feedback-1125 S3, S4). Nothing is deleted: it only
     // flags or creates one folder per user and re-points cards that have no primary collection.
     await client.query("ALTER TABLE folders ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT false");

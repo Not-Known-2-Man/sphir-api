@@ -107,3 +107,39 @@ CREATE TABLE IF NOT EXISTS follows (
   CHECK (follower_id <> followed_id)
 );
 CREATE INDEX IF NOT EXISTS follows_followed_status_idx ON follows (followed_id, status);
+
+-- Hidden content (S3): set by operator script; visible only to the owner.
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS hidden_at TIMESTAMPTZ;
+ALTER TABLE folders    ADD COLUMN IF NOT EXISTS hidden_at TIMESTAMPTZ;
+
+-- User blocks (S2).
+CREATE TABLE IF NOT EXISTS blocks (
+  blocker_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  blocked_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (blocker_id, blocked_id),
+  CHECK (blocker_id <> blocked_id)
+);
+CREATE INDEX IF NOT EXISTS blocks_blocked_idx ON blocks (blocked_id);
+
+-- Content reports (S3). Survives deletion of the reported card or collection via ON DELETE SET NULL.
+CREATE TABLE IF NOT EXISTS reports (
+  id               SERIAL      PRIMARY KEY,
+  reporter_id      INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reported_user_id INT         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  target_type      VARCHAR(20) NOT NULL CHECK (target_type IN ('profile', 'collection', 'card')),
+  collection_id    INT                  REFERENCES folders(id)    ON DELETE SET NULL,
+  card_id          INT                  REFERENCES businesses(id) ON DELETE SET NULL,
+  reported_title   TEXT        NOT NULL DEFAULT '',
+  reason           VARCHAR(30) NOT NULL CHECK (reason IN ('spam', 'harassment', 'sexual', 'violence', 'illegal', 'other')),
+  details          TEXT        NOT NULL DEFAULT '',
+  status           VARCHAR(20) NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'hidden', 'dismissed')),
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  closed_at        TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS reports_open_profile_uniq
+  ON reports (reporter_id, reported_user_id) WHERE status = 'open' AND target_type = 'profile';
+CREATE UNIQUE INDEX IF NOT EXISTS reports_open_collection_uniq
+  ON reports (reporter_id, collection_id) WHERE status = 'open' AND target_type = 'collection' AND collection_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS reports_open_card_uniq
+  ON reports (reporter_id, card_id) WHERE status = 'open' AND target_type = 'card' AND card_id IS NOT NULL;
