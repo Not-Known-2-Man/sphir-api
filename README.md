@@ -210,13 +210,43 @@ requests in both directions.
   and `collections` is `[{ id, name, privacy, card_count }]`.
 - `GET /api/v1/users/:username/collections/:id` (auth required; `403` for guests) returns
   `{ collection: { id, name, privacy }, cards }`. `cards` excludes locked (`is_private`) cards, includes
-  cards attached via `business_folders` as well as primary `folder_id`, and exposes the same fields as
-  `GET /api/v1/public/:token` (`title`, `description`, `type`, `content_kind`, `url`, `image`, `price`,
+  cards attached via `business_folders` as well as primary `folder_id`, and exposes `id` (for
+  `POST /api/v1/reports`) plus the same fields as `GET /api/v1/public/:token` (`title`, `description`, `type`, `content_kind`, `url`, `image`, `price`,
   `site`, `published`, `tags`).
 - Visibility rule: approved followers and `self` see `public` and `connections` collections; all other
   viewers (`none`, `pending`, or after reject/unfollow/remove) see `public` only; `private` collections are
   never shown. `card_count` counts only unlocked cards. Unknown usernames, users without a username, guest
   accounts, non-numeric or foreign collection ids, and non-visible collections all return `404 { "error": "Not found" }`.
+
+### Blocking users
+```
+POST   /api/v1/blocks            Body: { username } -> { username, display_name } (201, or 200 if already blocked)
+DELETE /api/v1/blocks/:username  -> 204 (also when no block existed)
+GET    /api/v1/blocks            -> [{ username, display_name }] (newest first; [] for guests)
+```
+
+- Guests get `403` on writes. Missing `username` or blocking yourself returns `422`; unknown users return `404`.
+- Blocking deletes follow rows and pending requests in both directions. While a block exists in either direction, neither user appears in search, follow requests, followers, or following; `follow`, `profile`, and `collections` return `404`. Unblocking restores nothing.
+- Deleting an account removes its blocks in both directions.
+
+### Reporting content
+```
+POST   /api/v1/reports           Body: { username, collection_id?, card_id?, reason, details? } -> 201 { id }
+```
+
+- `reason` must be one of `spam`, `harassment`, `sexual`, `violence`, `illegal`, `other`; `details` is optional (max 1000 chars). `card_id` requires `collection_id`. Invalid bodies return `422`; guests get `403`; targets the caller cannot see return `404`.
+- A block in either direction does not stop a report about the person (without `collection_id`); their collections and cards return `404`.
+- Reporting the same target again while the first report is `open` returns the existing report with `200 { id }`.
+- The target's title or name is copied into the report, and reports survive deletion of the reported card or collection. Deleting an account removes reports it made and reports about it.
+
+Operator CLI (`scripts/reports.js`, no HTTP admin endpoint):
+```bash
+node scripts/reports.js list
+node scripts/reports.js hide <reportId>
+node scripts/reports.js dismiss <reportId>
+```
+
+- `hide` sets `hidden_at` on the reported card; on the reported collection and every card in it, also where those cards are in other collections; or, for a profile report, on all collections and cards of that user. It closes the report as `hidden`. Hidden content is visible only to its owner (not in profiles, collections, public share links, or "Already on Sphir"). `dismiss` closes the report as `dismissed`. Both accept only open reports, and there is no command to show hidden content again.
 
 ### Content kind
 
@@ -230,6 +260,8 @@ AI suggests it: `GET`/`POST /api/v1/preview` and `POST /api/v1/ai/card-from-text
 ### AI card fill and language
 
 AI-generated card descriptions (link previews and photo/screenshot text) are written in the caller's preferred language based on the `Accept-Language` header (Spanish when the first preference is `es*`, English otherwise). Titles preserve the original language of the source page or work.
+
+`GET /api/v1/preview?ai=false` and `POST /api/v1/preview` with `"ai": false` skip the AI call (consuming no daily AI quota) and answer from page metadata only with `ai: false`. Any other value behaves as normal.
 
 ## Environment variables (optional)
 
